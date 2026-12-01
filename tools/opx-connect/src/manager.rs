@@ -267,6 +267,9 @@ pub fn manager_run(root: &Path) -> Result<()> {
     let mut entries = HashMap::new();
     for profile in registry.servers {
         let mut entry = RuntimeEntry::new(profile, !application.background_manager.paused);
+        if application.background_manager.paused {
+            entry.state = "paused".into();
+        }
         if entry.desired {
             entry.retry_at = Some(Instant::now());
         }
@@ -740,6 +743,9 @@ fn reconcile(root: &Path, entries: &mut HashMap<Uuid, RuntimeEntry>, paused: boo
             entry.profile = profile;
         } else {
             let mut entry = RuntimeEntry::new(profile, !paused);
+            if paused {
+                entry.state = "paused".into();
+            }
             if entry.desired {
                 entry.retry_at = Some(Instant::now());
             }
@@ -807,12 +813,7 @@ fn record_failure(entry: &mut RuntimeEntry, error: &ConnectionError) {
     }
     .into();
     entry.retry_at = (entry.desired && entry.profile.connection.auto_reconnect).then(|| {
-        Instant::now()
-            + retry_delay(
-                entry.failures,
-                failure_started.elapsed(),
-                retry_jitter(),
-            )
+        Instant::now() + retry_delay(entry.failures, failure_started.elapsed(), retry_jitter())
     });
 }
 
@@ -872,11 +873,7 @@ fn tick(
             entry.retry_at =
                 (entry.desired && entry.profile.connection.auto_reconnect).then(|| {
                     Instant::now()
-                        + retry_delay(
-                            entry.failures,
-                            failure_started.elapsed(),
-                            retry_jitter(),
-                        )
+                        + retry_delay(entry.failures, failure_started.elapsed(), retry_jitter())
                 });
         }
     }
@@ -938,11 +935,7 @@ fn retry_jitter() -> i64 {
     (nanos % 21) as i64 - 10
 }
 
-fn retry_delay(
-    failures: u32,
-    continuous_failure: Duration,
-    jitter_percent: i64,
-) -> Duration {
+fn retry_delay(failures: u32, continuous_failure: Duration, jitter_percent: i64) -> Duration {
     let prolonged = continuous_failure >= Duration::from_secs(600);
     let base = if prolonged {
         300
@@ -953,7 +946,11 @@ fn retry_delay(
     };
     let base_millis = base as i128 * 1_000;
     let jittered = base_millis * (100 + jitter_percent as i128) / 100;
-    let maximum = if prolonged { 330_000 } else { RETRY_MAX.as_millis() as i128 };
+    let maximum = if prolonged {
+        330_000
+    } else {
+        RETRY_MAX.as_millis() as i128
+    };
     Duration::from_millis(jittered.clamp(1, maximum) as u64)
 }
 
@@ -1257,13 +1254,10 @@ mod tests {
             let lower = retry_delay(failures, Duration::ZERO, -10);
             let upper = retry_delay(failures, Duration::ZERO, 10);
             assert!(lower >= Duration::from_millis(base_seconds * 900));
-            assert!(upper <= Duration::from_secs(base_seconds));
+            assert!(upper <= Duration::from_millis(base_seconds * 1_100));
             assert!(lower <= upper);
         }
-        assert_eq!(
-            retry_delay(20, Duration::from_secs(599), 0),
-            RETRY_MAX
-        );
+        assert_eq!(retry_delay(20, Duration::from_secs(599), 0), RETRY_MAX);
         assert_eq!(
             retry_delay(20, Duration::from_secs(600), 0),
             Duration::from_secs(300)
