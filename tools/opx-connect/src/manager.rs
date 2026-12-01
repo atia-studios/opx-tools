@@ -37,6 +37,8 @@ struct Request {
     operation: String,
     #[serde(default)]
     server_id: Option<String>,
+    #[serde(default)]
+    profile_signature: Option<ProfileSignature>,
 }
 
 #[derive(Serialize)]
@@ -48,7 +50,8 @@ struct Response {
     error: Option<Value>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct ProfileSignature {
     host: String,
     port: u16,
@@ -58,6 +61,12 @@ struct ProfileSignature {
     identity_id: Option<Uuid>,
     host_key_fingerprint: Option<String>,
     keepalive_seconds: u32,
+}
+
+pub struct ReusableConnection {
+    pub control_path: PathBuf,
+    pub trusted_hosts_path: PathBuf,
+    pub generation: u64,
 }
 
 struct RuntimeEntry {
@@ -480,6 +489,16 @@ fn ipc_stream_error(error: std::io::Error) -> Error {
 
 #[cfg(unix)]
 fn request(root: &Path, operation: &str, server_id: Option<&str>) -> Result<Value> {
+    request_with_signature(root, operation, server_id, None)
+}
+
+#[cfg(unix)]
+fn request_with_signature(
+    root: &Path,
+    operation: &str,
+    server_id: Option<&str>,
+    profile_signature: Option<&ProfileSignature>,
+) -> Result<Value> {
     use std::os::unix::net::UnixStream;
     let path = socket_path(root).map_err(|_| {
         Error(
@@ -503,7 +522,7 @@ fn request(root: &Path, operation: &str, server_id: Option<&str>) -> Result<Valu
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(ipc_stream_error)?;
-    let request = json!({"protocol_version":PROTOCOL_VERSION,"request_id":Uuid::new_v4().to_string(),"operation":operation,"server_id":server_id});
+    let request = json!({"protocol_version":PROTOCOL_VERSION,"request_id":Uuid::new_v4().to_string(),"operation":operation,"server_id":server_id,"profile_signature":profile_signature});
     serde_json::to_writer(&mut stream, &request).map_err(|_| {
         Error(
             27,
@@ -572,6 +591,62 @@ fn handle_request(
     auto_start: bool,
 ) -> Result<(Value, bool)> {
     match request.operation.as_str() {
+        "reuse" => {
+            let id = request
+                .server_id
+                .as_deref()
+                .and_then(|selector| Uuid::parse_str(selector).ok())
+                .ok_or(Error(
+                    2,
+                    "INVALID_ARGUMENT",
+                    "Connection reuse requires a stable server UUID.",
+                    None,
+                ))?;
+            let expected = request.profile_signature.as_ref().ok_or(Error(
+                2,
+                "INVALID_ARGUMENT",
+                "Connection reuse requires the caller's registered profile signature.",
+                None,
+            ))?;
+            reconcile(root, entries, *paused);
+            if *paused {
+                return Ok((json!({"available":false,"reason":"paused"}), false));
+            }
+            let (_, registry) = config::load(root)?;
+            let profile = registry
+                .servers
+                .into_iter()
+                .find(|profile| profile.id == id)
+                .ok_or(Error::MISSING)?;
+            let current_signature = profile_signature(&profile);
+            if &current_signature != expected {
+                return Ok((json!({"available":false,"reason":"profile_changed"}), false));
+            }
+            profile.authentication.validate_selected_identity()?;
+            ssh::manager_trust_store(
+                &profile.details(),
+                profile.verification.host_key_fingerprint.as_deref(),
+            )?;
+            let Some(entry) = entries.get_mut(&id) else {
+                return Ok((json!({"available":false,"reason":"not_connected"}), false));
+            };
+            if entry.signature != current_signature || entry.state != "connected" {
+                return Ok((json!({"available":false,"reason":"not_connected"}), false));
+            }
+            let Some(managed) = entry.managed.as_mut() else {
+                return Ok((json!({"available":false,"reason":"not_connected"}), false));
+            };
+            let Some(control_path) = managed.reusable_control_path(&profile.details()) else {
+                return Ok((
+                    json!({"available":false,"reason":"transport_unavailable"}),
+                    false,
+                ));
+            };
+            Ok((
+                json!({"available":true,"server_id":id,"generation":entry.generation,"control_path":control_path,"trusted_hosts_path":managed.trusted_hosts_path()}),
+                false,
+            ))
+        }
         "status" | "server_status" => {
             let data = status_data(entries, *paused, auto_start);
             if request.operation == "server_status" {
@@ -902,6 +977,7 @@ fn tick(
         let Some(entry) = entries.get_mut(&id) else {
             continue;
         };
+        entry.generation = entry.generation.wrapping_add(1);
         entry.connecting = true;
         entry.retry_at = None;
         entry.state = if entry.failures == 0 {
@@ -1183,6 +1259,71 @@ pub fn capabilities() -> Value {
         "automatic_startup": false,
         "platform_runtime_verified": false
     })
+}
+
+pub fn reusable_connection(root: &Path, profile: &Profile) -> Result<Option<ReusableConnection>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let id = profile.id.to_string();
+        let expected = profile_signature(profile);
+        let response = request_with_signature(root, "reuse", Some(&id), Some(&expected))?;
+        if response["available"] != true
+            || response["server_id"] != id
+            || response["generation"].as_u64().is_none()
+        {
+            return Ok(None);
+        }
+        let generation = response["generation"].as_u64().unwrap();
+        let runtime = private_runtime_dir(root)?;
+        let compact = profile.id.simple().to_string();
+        let control_path = runtime.join(format!("s-{}-{generation}.sock", &compact[..16]));
+        if response["control_path"].as_str() != Some(control_path.to_string_lossy().as_ref()) {
+            return Ok(None);
+        }
+        let metadata = fs::symlink_metadata(&control_path).map_err(|_| {
+            Error(
+                27,
+                "CONNECTION_REUSE_UNAVAILABLE",
+                "The manager's control socket disappeared before attachment.",
+                None,
+            )
+        })?;
+        if !metadata.file_type().is_socket()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(Error::ACCESS);
+        }
+        Ok(Some(ReusableConnection {
+            control_path,
+            trusted_hosts_path: PathBuf::from(response["trusted_hosts_path"].as_str().ok_or(
+                Error(
+                    27,
+                    "CONNECTION_REUSE_UNAVAILABLE",
+                    "The manager did not identify the managed trusted-host material.",
+                    None,
+                ),
+            )?),
+            generation,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, profile);
+        Ok(None)
+    }
+}
+
+pub fn reusable_connection_if_available(
+    root: &Path,
+    profile: &Profile,
+) -> Result<Option<ReusableConnection>> {
+    match reusable_connection(root, profile) {
+        Err(error) if matches!(error.1, "MANAGER_NOT_RUNNING" | "IPC_CONNECTION_FAILED") => {
+            Ok(None)
+        }
+        result => result,
+    }
 }
 
 pub fn manager_status(root: &Path) -> Result<Value> {

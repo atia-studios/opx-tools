@@ -128,10 +128,11 @@ fn main() -> ExitCode {
                 port,
                 json,
                 no_animation,
+                fresh,
             } => {
                 let progressive = !json && !no_animation && stdout_terminal && stdin_terminal;
                 let result = paths::root().and_then(|root| match (server_id, host) {
-                    (Some(id), None) => cli::run_profile_test(&root, &id, !json && stdout_terminal, progressive, !json && stdout_terminal && stdin_terminal),
+                    (Some(id), None) => cli::run_profile_test_mode(&root, &id, !json && stdout_terminal, progressive, !json && stdout_terminal && stdin_terminal, fresh),
                     (None, Some(host)) => cli::run_test(host, username, port, !json, progressive, !json && stdout_terminal && stdin_terminal),
                     _ => Err(error::Error(2, "INVALID_ARGUMENT", "Provide either a registered server ID/name or --host with explicit connection details.", None)),
                 });
@@ -150,12 +151,13 @@ fn main() -> ExitCode {
             } => {
                 let progressive = !json && !no_animation && stdout_terminal && stdin_terminal;
                 let result = paths::root().and_then(|root| {
-                    cli::run_profile_test(
+                    cli::run_profile_test_mode(
                         &root,
                         &server_id,
                         !json && stdout_terminal,
                         progressive,
                         !json && stdout_terminal && stdin_terminal,
+                        false,
                     )
                 });
                 output::finish("refresh", json, result).into()

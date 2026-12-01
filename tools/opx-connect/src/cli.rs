@@ -3,7 +3,7 @@ use crate::{
     connectivity::ServerDetails,
     doctor,
     error::{Error, Result},
-    keys, manager, paths, setup, style,
+    keys, manager, paths, setup, ssh, style,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -63,6 +63,9 @@ pub enum Action {
         json: bool,
         #[arg(long)]
         no_animation: bool,
+        /// Force independent SSH authentication instead of testing a managed transport.
+        #[arg(long)]
+        fresh: bool,
     },
     Info {
         server_id: String,
@@ -269,6 +272,8 @@ pub fn run_test(
         "port": details.port,
         "username": details.username,
         "connection_verified": true,
+        "connection_mode": "direct",
+        "authentication_verified_fresh": true,
         "authentication": "ssh_public_key",
         "server_info": verified.info.value(),
         "persisted": false
@@ -320,16 +325,75 @@ pub fn run_profile_test(
     progressive: bool,
     interactive: bool,
 ) -> Result<Value> {
+    run_profile_test_mode(root, selector, human, progressive, interactive, true)
+}
+
+pub fn run_profile_test_mode(
+    root: &Path,
+    selector: &str,
+    human: bool,
+    progressive: bool,
+    interactive: bool,
+    fresh: bool,
+) -> Result<Value> {
     let profile = find_profile(root, selector)?;
     profile.authentication.validate_selected_identity()?;
     let details = profile.details();
-    let outcome = connection::verify_with_identity(
-        &details,
-        profile.authentication.selected_identity_file(),
-        progressive,
-        human,
-        |key| interactive.then(|| setup::confirm_unknown_key(key, &profile.host)),
-    );
+    if !fresh {
+        #[cfg(unix)]
+        if let Some(reuse) = manager::reusable_connection_if_available(root, &profile)? {
+            let mut info = ssh::retrieve_info_reusing(
+                &details,
+                &reuse.control_path,
+                &reuse.trusted_hosts_path,
+                profile.authentication.selected_identity_file(),
+            )
+            .map_err(Error::from)?;
+            let timestamp = config::now_timestamp();
+            info.retrieved_at = Some(timestamp);
+            let mut updated = profile.clone();
+            updated.server_info = Some(info.clone());
+            config::replace_profile(root, &profile, updated)?;
+            if human {
+                println!(
+                    "{}",
+                    style::success(
+                        "The existing managed SSH transport responded. Current saved credentials were not freshly authenticated."
+                    )
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info.value()).unwrap_or_default()
+                );
+            }
+            return Ok(json!({
+                "id": profile.id,
+                "connection_verified": true,
+                "connection_mode": "managed_reuse",
+                "authentication_verified_fresh": false,
+                "connection_generation": reuse.generation,
+                "server_info": info.value(),
+                "persisted": true
+            }));
+        }
+    }
+    let outcome = if profile.verification.host_key_fingerprint.is_some() {
+        connection::verify_registered_with_identity(
+            &details,
+            profile.authentication.selected_identity_file(),
+            profile.verification.host_key_fingerprint.as_deref(),
+            progressive,
+            human,
+        )
+    } else {
+        connection::verify_with_identity(
+            &details,
+            profile.authentication.selected_identity_file(),
+            progressive,
+            human,
+            |key| interactive.then(|| setup::confirm_unknown_key(key, &profile.host)),
+        )
+    };
     let mut updated = profile.clone();
     updated.verification.last_attempt_at = Some(config::now_timestamp());
     let value = match outcome {
@@ -343,7 +407,7 @@ pub fn run_profile_test(
             let mut info = verified.info;
             info.retrieved_at = Some(timestamp.clone());
             updated.server_info = Some(info.clone());
-            json!({"id":profile.id,"connection_verified":true,"server_info":info.value(),"persisted":true})
+            json!({"id":profile.id,"connection_verified":true,"connection_mode":"direct","authentication_verified_fresh":true,"server_info":info.value(),"persisted":true})
         }
         Err(error) => {
             updated.verification.status = match error.code {

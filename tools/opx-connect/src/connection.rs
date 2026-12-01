@@ -66,6 +66,28 @@ fn verify_identity(
 pub fn open_ssh_session_with_identity(
     details: &ServerDetails,
     identity_file: Option<&std::path::Path>,
+    approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
+) -> Result<std::process::ExitStatus, ConnectionError> {
+    open_ssh_session_with_expected_host_key(details, identity_file, None, approve_unknown)
+}
+
+pub fn open_registered_ssh_session_with_identity(
+    details: &ServerDetails,
+    identity_file: Option<&std::path::Path>,
+    expected_host_fingerprint: Option<&str>,
+) -> Result<std::process::ExitStatus, ConnectionError> {
+    open_ssh_session_with_expected_host_key(
+        details,
+        identity_file,
+        expected_host_fingerprint,
+        |_| None,
+    )
+}
+
+fn open_ssh_session_with_expected_host_key(
+    details: &ServerDetails,
+    identity_file: Option<&std::path::Path>,
+    expected_host_fingerprint: Option<&str>,
     mut approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
 ) -> Result<std::process::ExitStatus, ConnectionError> {
     ssh::validate_identity_file(identity_file)?;
@@ -75,35 +97,54 @@ pub fn open_ssh_session_with_identity(
         false,
         true,
     )?;
-    let addresses = terminal::run_stage(
-        "Hostname resolved",
-        || connectivity::resolve(&details.host, details.port),
-        false,
-        true,
-    )?;
-    terminal::run_stage(
-        "Server reachable",
-        || connectivity::check_tcp(&addresses),
-        false,
-        true,
-    )?;
-    let keys = terminal::run_stage(
-        "SSH service responding",
-        || ssh::scan_keys(details),
-        false,
-        true,
-    )?;
-    let (_key, trust) = verify_identity(details, &keys, false, true, &mut approve_unknown)?;
+    let trust = if let Some(expected_fingerprint) = expected_host_fingerprint {
+        let name = "Previously approved SSH host key";
+        let started = terminal::begin_check(name, false, true);
+        match ssh::approved_host_key(details, expected_fingerprint)
+            .and_then(|key| ssh::trust_store(details, &key))
+        {
+            Ok(trust) => {
+                terminal::finish_check(name, CheckState::Pass, started, false, true);
+                trust
+            }
+            Err(error) => {
+                terminal::finish_check(name, CheckState::Fail, started, false, true);
+                return Err(error);
+            }
+        }
+    } else {
+        let addresses = terminal::run_stage(
+            "Hostname resolved",
+            || connectivity::resolve(&details.host, details.port),
+            false,
+            true,
+        )?;
+        terminal::run_stage(
+            "Server reachable",
+            || connectivity::check_tcp(&addresses),
+            false,
+            true,
+        )?;
+        let keys = terminal::run_stage(
+            "SSH service responding",
+            || ssh::scan_keys(details),
+            false,
+            true,
+        )?;
+        verify_identity(details, &keys, false, true, &mut approve_unknown)?.1
+    };
     let safe_name = details.name.escape_default().to_string();
     let safe_username = details.username.escape_default().to_string();
     println!(
-        "\n{}\n{}\n\n{} {}\n{} {}\n\n{}\n  {}\n  {}\n\n{}\n{}",
+        "\n{}\n{}\n\n{} {}\n{} {}\n{} {}\n\n{}\n  {}\n  {}\n\n{}\n{}",
         style::brand("OPX CONNECT — SSH TERMINAL"),
         style::separator("----------------------------------------"),
         style::primary("Server:"),
         style::primary(&safe_name),
         style::primary("Username:"),
         style::primary(&safe_username),
+        style::primary("Connection:"),
+        style::secondary("Fresh direct SSH authentication"),
         style::primary("You are about to enter your server's terminal."),
         style::secondary("Type exit and press Enter, or press Ctrl+D at the shell prompt."),
         style::secondary("Emergency disconnect: press Enter, then type ~. (tilde, then period)."),
@@ -122,6 +163,49 @@ pub fn open_ssh_session_with_identity(
     } else {
         ssh::interactive_session(details, &trust)
     }
+}
+
+#[cfg(unix)]
+pub fn open_ssh_session_reusing(
+    details: &ServerDetails,
+    control_path: &std::path::Path,
+    trusted_hosts_path: &std::path::Path,
+    identity_file: Option<&std::path::Path>,
+) -> Result<std::process::ExitStatus, ConnectionError> {
+    terminal::run_stage(
+        "Connection details validated",
+        || connectivity::validate(details),
+        false,
+        true,
+    )?;
+    let safe_name = details.name.escape_default().to_string();
+    let safe_username = details.username.escape_default().to_string();
+    println!(
+        "\n{}\n{}\n\n{} {}\n{} {}\n{} {}\n\n{}\n  {}\n  {}\n\n{}\n{}",
+        style::brand("OPX CONNECT — SSH TERMINAL"),
+        style::separator("----------------------------------------"),
+        style::primary("Server:"),
+        style::primary(&safe_name),
+        style::primary("Username:"),
+        style::primary(&safe_username),
+        style::primary("Connection:"),
+        style::success("Existing managed SSH connection"),
+        style::primary("You are about to enter your server's terminal."),
+        style::secondary("Type exit and press Enter, or press Ctrl+D at the shell prompt."),
+        style::secondary(
+            "Enter, then ~. closes this terminal channel; the manager-owned connection remains separate."
+        ),
+        style::separator("----------------------------------------"),
+        style::progress("Opening SSH terminal..."),
+    );
+    io::stdout().flush().map_err(|_| {
+        ConnectionError::new(
+            "UNKNOWN_CONNECTION_ERROR",
+            "Could not flush the SSH terminal instructions to the terminal.",
+            13,
+        )
+    })?;
+    ssh::interactive_session_reusing(details, control_path, trusted_hosts_path, identity_file)
 }
 
 pub fn authorize_public_key(
@@ -171,6 +255,41 @@ pub fn verify_with_identity(
     identity_file: Option<&std::path::Path>,
     progressive: bool,
     human: bool,
+    approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
+) -> Result<VerifiedServer, ConnectionError> {
+    verify_with_expected_host_key(
+        details,
+        identity_file,
+        None,
+        progressive,
+        human,
+        approve_unknown,
+    )
+}
+
+pub fn verify_registered_with_identity(
+    details: &ServerDetails,
+    identity_file: Option<&std::path::Path>,
+    expected_host_fingerprint: Option<&str>,
+    progressive: bool,
+    human: bool,
+) -> Result<VerifiedServer, ConnectionError> {
+    verify_with_expected_host_key(
+        details,
+        identity_file,
+        expected_host_fingerprint,
+        progressive,
+        human,
+        |_| None,
+    )
+}
+
+fn verify_with_expected_host_key(
+    details: &ServerDetails,
+    identity_file: Option<&std::path::Path>,
+    expected_host_fingerprint: Option<&str>,
+    progressive: bool,
+    human: bool,
     mut approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
 ) -> Result<VerifiedServer, ConnectionError> {
     ssh::validate_identity_file(identity_file)?;
@@ -188,26 +307,47 @@ pub fn verify_with_identity(
         progressive,
         human,
     )?;
-    let addresses = terminal::run_stage(
-        "Hostname resolved",
-        || connectivity::resolve(&details.host, details.port),
-        progressive,
-        human,
-    )?;
-    terminal::run_stage(
-        "Server reachable",
-        || connectivity::check_tcp(&addresses),
-        progressive,
-        human,
-    )?;
-    let keys = terminal::run_stage(
-        "SSH service responding",
-        || ssh::scan_keys(details),
-        progressive,
-        human,
-    )?;
-    let (host_key, trust) =
-        verify_identity(details, &keys, progressive, human, &mut approve_unknown)?;
+    let (host_key, trust) = if let Some(expected_fingerprint) = expected_host_fingerprint {
+        let name = "Previously approved SSH host key";
+        let started = terminal::begin_check(name, progressive, human);
+        let key = ssh::approved_host_key(details, expected_fingerprint);
+        match key {
+            Ok(key) => match ssh::trust_store(details, &key) {
+                Ok(trust) => {
+                    terminal::finish_check(name, CheckState::Pass, started, progressive, human);
+                    (key, trust)
+                }
+                Err(error) => {
+                    terminal::finish_check(name, CheckState::Fail, started, progressive, human);
+                    return Err(error);
+                }
+            },
+            Err(error) => {
+                terminal::finish_check(name, CheckState::Fail, started, progressive, human);
+                return Err(error);
+            }
+        }
+    } else {
+        let addresses = terminal::run_stage(
+            "Hostname resolved",
+            || connectivity::resolve(&details.host, details.port),
+            progressive,
+            human,
+        )?;
+        terminal::run_stage(
+            "Server reachable",
+            || connectivity::check_tcp(&addresses),
+            progressive,
+            human,
+        )?;
+        let keys = terminal::run_stage(
+            "SSH service responding",
+            || ssh::scan_keys(details),
+            progressive,
+            human,
+        )?;
+        verify_identity(details, &keys, progressive, human, &mut approve_unknown)?
+    };
     let auth_name = "Authenticating with SSH";
     let auth_started = terminal::begin_check(auth_name, progressive, human);
     let authentication = if identity_file.is_some() {

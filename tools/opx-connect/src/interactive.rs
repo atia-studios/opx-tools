@@ -1,5 +1,6 @@
 use crate::{
-    cli, config, connection, connectivity, error::Result, input, keys, server_info, setup, style,
+    cli, config, connection, connectivity, error::Result, input, keys, manager, server_info, setup,
+    style,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -746,6 +747,38 @@ fn ssh_access_menu(root: &Path, id: uuid::Uuid) -> Result<()> {
     }
 }
 
+fn open_profile_terminal(
+    root: &Path,
+    profile: &config::Profile,
+) -> crate::error::Result<std::process::ExitStatus> {
+    profile.authentication.validate_selected_identity()?;
+    #[cfg(unix)]
+    if let Some(reuse) = manager::reusable_connection_if_available(root, profile)? {
+        return connection::open_ssh_session_reusing(
+            &profile.details(),
+            &reuse.control_path,
+            &reuse.trusted_hosts_path,
+            profile.authentication.selected_identity_file(),
+        )
+        .map_err(Into::into);
+    }
+    if profile.verification.host_key_fingerprint.is_some() {
+        connection::open_registered_ssh_session_with_identity(
+            &profile.details(),
+            profile.authentication.selected_identity_file(),
+            profile.verification.host_key_fingerprint.as_deref(),
+        )
+        .map_err(Into::into)
+    } else {
+        connection::open_ssh_session_with_identity(
+            &profile.details(),
+            profile.authentication.selected_identity_file(),
+            |key| Some(setup::confirm_unknown_key(key, &profile.host)),
+        )
+        .map_err(Into::into)
+    }
+}
+
 fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
     loop {
         let Some(profile) = selected_profile(root, id)? else {
@@ -769,12 +802,7 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
         };
         match choice.trim() {
             "1" => {
-                profile.authentication.validate_selected_identity()?;
-                match connection::open_ssh_session_with_identity(
-                    &profile.details(),
-                    profile.authentication.selected_identity_file(),
-                    |key| Some(setup::confirm_unknown_key(key, &profile.host)),
-                ) {
+                match open_profile_terminal(root, &profile) {
                     Ok(status) if status.success() => {
                         println!("{}", style::success("[PASS] SSH session closed."));
                     }
@@ -789,11 +817,9 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                             style::primary(&format!("SSH session ended unexpectedly: {reason}."))
                         );
                     }
-                    Err(error) => println!(
-                        "{} {}",
-                        style::error("[FAIL]"),
-                        style::primary(error.message)
-                    ),
+                    Err(error) => {
+                        println!("{} {}", style::error("[FAIL]"), style::primary(error.2))
+                    }
                 }
                 let _ = wait_for_server()?;
             }
@@ -898,13 +924,7 @@ pub fn ssh_access_cli(root: &Path, selector: &str) -> Result<()> {
 pub fn ssh_server_cli(root: &Path, selector: &str) -> Result<()> {
     require_interactive()?;
     let profile = cli::find_profile(root, selector)?;
-    profile.authentication.validate_selected_identity()?;
-    let status = connection::open_ssh_session_with_identity(
-        &profile.details(),
-        profile.authentication.selected_identity_file(),
-        |key| Some(setup::confirm_unknown_key(key, &profile.host)),
-    )
-    .map_err(crate::error::Error::from)?;
+    let status = open_profile_terminal(root, &profile)?;
     if status.success() {
         Ok(())
     } else {
