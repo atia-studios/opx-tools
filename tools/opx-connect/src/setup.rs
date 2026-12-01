@@ -3,7 +3,7 @@ use crate::{
     connectivity::{self, ConnectionError, ServerDetails},
     doctor,
     error::{Error, Result},
-    input,
+    input, keys,
     ssh::HostKey,
     style,
 };
@@ -302,6 +302,466 @@ fn cancelled() {
     let _ = input::read_line();
 }
 
+#[derive(Clone)]
+struct SelectedIdentity {
+    identity: keys::Identity,
+    reference: config::IdentityReference,
+    identity_file: std::path::PathBuf,
+    authorization_attempted: bool,
+}
+
+fn selected_identity(root: &std::path::Path, identity: keys::Identity) -> Result<SelectedIdentity> {
+    let (identity_file, public_key_file) = keys::reference_paths(root, &identity)?;
+    Ok(SelectedIdentity {
+        reference: config::IdentityReference {
+            identity_id: uuid::Uuid::new_v4(),
+            identity_file: identity_file.clone(),
+            public_key_file,
+            public_key_fingerprint: identity.fingerprint.clone(),
+            algorithm: identity.algorithm.clone(),
+            key_comment: identity.comment.clone(),
+            available_through_agent: identity.available_through_agent,
+            managed_by_opx: identity.managed_by_opx,
+        },
+        identity,
+        identity_file,
+        authorization_attempted: false,
+    })
+}
+
+fn choose_identity(root: &std::path::Path) -> Result<Option<SelectedIdentity>> {
+    let discovered = keys::discover()?;
+    let available: Vec<_> = discovered
+        .into_iter()
+        .filter(|key| key.private_key_file.is_some() || key.available_through_agent)
+        .collect();
+    println!("\n{}", style::brand("OPX CONNECT — SELECT SSH KEY"));
+    if available.is_empty() {
+        println!(
+            "{}",
+            style::secondary(
+                "No usable SSH identities were found. You can browse to a key or create a dedicated OPX key."
+            )
+        );
+    } else {
+        println!("{}", style::primary("Available SSH identities:"));
+        for (index, identity) in available.iter().enumerate() {
+            let label = identity
+                .private_key_file
+                .as_deref()
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().escape_default().to_string())
+                .unwrap_or_else(|| "SSH agent identity".into());
+            println!(
+                "\n{} {}\n    {} {}\n    {} {}\n    {}",
+                style::option(&format!("[{}]", index + 1)),
+                style::primary(&label),
+                style::secondary("Type:"),
+                style::secondary(&identity.algorithm),
+                style::secondary("Fingerprint:"),
+                style::secondary(&identity.fingerprint),
+                style::secondary(if identity.available_through_agent {
+                    "Available through SSH agent"
+                } else {
+                    "Local identity file"
+                })
+            );
+        }
+    }
+    let browse = available.len() + 1;
+    let create = browse + 1;
+    let back = create + 1;
+    println!(
+        "\n{}\n{}\n{}",
+        style::option(&format!("[{browse}] Browse for another SSH key")),
+        style::option(&format!("[{create}] Create a dedicated OPX key")),
+        style::option(&format!("[{back}] Back"))
+    );
+    print!("{} ", style::primary("Select an option:"));
+    io::stdout().flush()?;
+    let Some(choice) = input::read_line() else {
+        return Ok(None);
+    };
+    let choice = choice.trim().parse::<usize>().ok();
+    if let Some(index) = choice.filter(|number| (1..=available.len()).contains(number)) {
+        let identity = available[index - 1].clone();
+        return selected_identity(root, identity).map(Some);
+    }
+    if choice == Some(browse) {
+        print!(
+            "{}\n> ",
+            style::primary(
+                "Enter the path to the existing private key (its .pub file must also exist):"
+            )
+        );
+        io::stdout().flush()?;
+        let Some(path) = input::read_line() else {
+            return Ok(None);
+        };
+        if path.trim().is_empty() || path.trim().eq_ignore_ascii_case("q") {
+            return Ok(None);
+        }
+        let identity = keys::import_reference(std::path::Path::new(path.trim()))?;
+        if identity.private_key_file.is_none() {
+            println!(
+                "{}",
+                style::warning("The matching private identity file is unavailable.")
+            );
+            return Ok(None);
+        }
+        return selected_identity(root, identity).map(Some);
+    }
+    if choice == Some(create) {
+        return create_identity(root);
+    }
+    Ok(None)
+}
+
+fn create_identity(root: &std::path::Path) -> Result<Option<SelectedIdentity>> {
+    println!(
+        "\n{}\n\n{}\n{}\n{}",
+        style::brand("OPX CONNECT — SSH KEY SECURITY"),
+        style::primary("A passphrase protects your private key if someone obtains the file."),
+        style::option("[1] Protect my key with a passphrase (Recommended)"),
+        style::option("[2] Create a key without a passphrase")
+    );
+    print!("{} ", style::primary("Select 1 or 2, or q to cancel:"));
+    io::stdout().flush()?;
+    let Some(choice) = input::read_line() else {
+        return Ok(None);
+    };
+    let protected = match choice.trim() {
+        "1" => true,
+        "2" => {
+            println!(
+                "{}",
+                style::warning("[WARN] This private key will not be protected by a passphrase.")
+            );
+            print!(
+                "{} ",
+                style::warning("Continue without a passphrase? [y/N]:")
+            );
+            io::stdout().flush()?;
+            if !input::read_line().is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y")) {
+                return Ok(None);
+            }
+            false
+        }
+        _ => return Ok(None),
+    };
+    let identity = keys::generate(protected)?;
+    println!(
+        "{} {}",
+        style::success("SSH key generated and validated:"),
+        style::primary(&identity.fingerprint)
+    );
+    if protected {
+        println!(
+            "{}",
+            style::secondary("Unlock it in your OpenSSH agent with ssh-add before testing access.")
+        );
+    }
+    selected_identity(root, identity).map(Some)
+}
+
+enum ManualOutcome {
+    Verify,
+    Back,
+    Cancel,
+}
+
+fn manual_authorization(
+    details: &ServerDetails,
+    identity: &keys::Identity,
+) -> Result<ManualOutcome> {
+    let public_key = keys::canonical_public_key(&identity.public_key_line)?;
+    let command = keys::manual_install_command(&identity.public_key_line)?;
+    let clipboard = keys::clipboard_available();
+    loop {
+        println!(
+            "\n{}\n\n{}\n\n{}\n{}\n{}\n\n{}\n{}",
+            style::brand("OPX CONNECT — MANUAL AUTHORIZATION"),
+            style::primary("1. Open your VPS provider's website and open this server's console."),
+            style::primary(&format!(
+                "2. Sign in as the SSH user: {}",
+                details.username.escape_default()
+            )),
+            style::primary(
+                "3. Run the installation command in the REMOTE server console, not on this computer:"
+            ),
+            style::secondary(&command),
+            style::primary(
+                "This adds only the public key. Keep your private key on this computer."
+            ),
+            style::secondary("Wait here as long as you need; OPX will not time out this step.")
+        );
+        if clipboard {
+            println!(
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                style::option("[1] Copy public SSH key"),
+                style::option("[2] Copy installation command"),
+                style::option("[3] Show instructions again"),
+                style::option("[4] Verify connection"),
+                style::option("[5] Choose another authorization method"),
+                style::option("[6] Cancel setup")
+            );
+        } else {
+            println!(
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                style::option("[1] Show public SSH key"),
+                style::option("[2] Show installation command"),
+                style::option("[3] Show instructions again"),
+                style::option("[4] Verify connection"),
+                style::option("[5] Choose another authorization method"),
+                style::option("[6] Cancel setup")
+            );
+        }
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        match input::read_line().as_deref().map(str::trim) {
+            Some("1") if clipboard => println!(
+                "{}",
+                style::success(if keys::copy_to_clipboard(&public_key) {
+                    "Public key copied to clipboard."
+                } else {
+                    "Clipboard could not be accessed; copy the public key shown below."
+                })
+            ),
+            Some("1") => println!("{}", style::primary(&public_key)),
+            Some("2") if clipboard => println!(
+                "{}",
+                style::success(if keys::copy_to_clipboard(&command) {
+                    "Installation command copied to clipboard."
+                } else {
+                    "Clipboard could not be accessed; copy the command shown above."
+                })
+            ),
+            Some("2") => println!("{}", style::primary(&command)),
+            Some("3") => continue,
+            Some("4") => return Ok(ManualOutcome::Verify),
+            Some("5") => return Ok(ManualOutcome::Back),
+            _ => return Ok(ManualOutcome::Cancel),
+        }
+    }
+}
+
+enum AuthRecovery {
+    Retry,
+    Edit,
+    Cancel,
+}
+
+pub fn select_identity_for_management(
+    root: &std::path::Path,
+) -> Result<
+    Option<(
+        config::IdentityReference,
+        std::path::PathBuf,
+        keys::Identity,
+    )>,
+> {
+    Ok(choose_identity(root)?.map(|selected| {
+        (
+            selected.reference,
+            selected.identity_file,
+            selected.identity,
+        )
+    }))
+}
+
+fn authentication_recovery(
+    root: &std::path::Path,
+    details: &ServerDetails,
+    selected: &mut Option<SelectedIdentity>,
+) -> Result<AuthRecovery> {
+    loop {
+        if selected.is_none() {
+            println!(
+                "\n{}\n\n{}\n\n{}\n{}\n\n{}",
+                style::brand("OPX CONNECT — SERVER ACCESS"),
+                style::success("[PASS] Server reachable and identity verified"),
+                style::error("[FAIL] SSH authentication unsuccessful"),
+                style::primary(
+                    "Your computer could not authenticate using the SSH identities it tried. The username or server policy may also be the cause."
+                ),
+                style::secondary(
+                    "Select an existing key, create a dedicated key, or retry the current connection."
+                )
+            );
+            println!(
+                "{}\n{}\n{}\n{}\n{}",
+                style::option("[1] Use an existing SSH key"),
+                style::option("[2] Create a new SSH key (Recommended for new users)"),
+                style::option("[3] Retry connection"),
+                style::option("[4] Edit connection details"),
+                style::option("[5] Cancel setup")
+            );
+            print!("{} ", style::primary("Select an option:"));
+            io::stdout().flush()?;
+            match input::read_line().as_deref().map(str::trim) {
+                Some("1") => match choose_identity(root) {
+                    Ok(Some(identity)) => {
+                        *selected = Some(identity);
+                        return Ok(AuthRecovery::Retry);
+                    }
+                    Ok(None) => continue,
+                    Err(error) => {
+                        println!("{}: {}", style::error(error.1), style::primary(error.2));
+                        continue;
+                    }
+                },
+                Some("2") => match create_identity(root) {
+                    Ok(Some(identity)) => {
+                        *selected = Some(identity);
+                        return Ok(AuthRecovery::Retry);
+                    }
+                    Ok(None) => continue,
+                    Err(error) => {
+                        println!("{}: {}", style::error(error.1), style::primary(error.2));
+                        continue;
+                    }
+                },
+                Some("3") => return Ok(AuthRecovery::Retry),
+                Some("4") => return Ok(AuthRecovery::Edit),
+                _ => return Ok(AuthRecovery::Cancel),
+            }
+        }
+        let identity = selected.as_ref().expect("selection exists").clone();
+        println!(
+            "\n{}\n\n{} {}\n\n{}\n{}\n{}\n{}\n{}\n{}",
+            style::brand("OPX CONNECT — AUTHORIZE THIS COMPUTER"),
+            style::primary("Selected key:"),
+            style::secondary(&identity.identity.fingerprint),
+            style::primary(
+                "The public key can be installed on your server; the private key stays on this computer."
+            ),
+            style::option("[1] Authorize using my server password"),
+            style::option("[2] Authorize manually in the provider console"),
+            style::option("[3] Choose a different SSH key"),
+            style::option("[4] Unlock this key using the SSH agent"),
+            style::option("[5] Retry selected key  [6] Edit details  [7] Cancel setup")
+        );
+        if identity.authorization_attempted {
+            println!(
+                "{}",
+                style::warning(
+                    "A prior authorization may have installed this public key. OPX will not remove it automatically."
+                )
+            );
+        }
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        match input::read_line().as_deref().map(str::trim) {
+            Some("1") => {
+                if let Err(error) = keys::validate_reference(&identity.reference) {
+                    println!("{}: {}", style::error(error.1), style::primary(error.2));
+                    continue;
+                }
+                println!(
+                    "{}\n{}",
+                    style::primary(
+                        "OPX will use your server password once to install only this public key."
+                    ),
+                    style::secondary(
+                        "The password is entered directly into OpenSSH, is not stored, and OPX will not change SSH server settings."
+                    )
+                );
+                print!("{} ", style::warning("Continue? [y/N]:"));
+                io::stdout().flush()?;
+                if !input::read_line().is_some_and(|line| line.trim().eq_ignore_ascii_case("y")) {
+                    continue;
+                }
+                if let Some(current) = selected.as_mut() {
+                    current.authorization_attempted = true;
+                }
+                match connection::authorize_public_key(
+                    details,
+                    &identity.identity.public_key_line,
+                    |key| Some(approve_fingerprint(key, &details.host)),
+                ) {
+                    Ok(already_present) => {
+                        println!(
+                            "{}",
+                            style::success(if already_present {
+                                "[PASS] This public key was already authorized; verifying the selected identity."
+                            } else {
+                                "[PASS] Public key installed; verifying the selected identity."
+                            })
+                        );
+                        return Ok(AuthRecovery::Retry);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            "HOST_KEY_CHANGED"
+                                | "HOST_KEY_UNTRUSTED"
+                                | "OPERATION_CANCELLED"
+                                | "SSH_PROTOCOL_ERROR"
+                        ) =>
+                    {
+                        return Err(error.into());
+                    }
+                    Err(error) => println!(
+                        "{} {}",
+                        style::error("[FAIL]"),
+                        style::primary(error.message)
+                    ),
+                }
+            }
+            Some("2") => match manual_authorization(details, &identity.identity)? {
+                ManualOutcome::Verify => {
+                    if let Some(current) = selected.as_mut() {
+                        current.authorization_attempted = true;
+                    }
+                    return Ok(AuthRecovery::Retry);
+                }
+                ManualOutcome::Back => continue,
+                ManualOutcome::Cancel => return Ok(AuthRecovery::Cancel),
+            },
+            Some("3") => match choose_identity(root) {
+                Ok(Some(new_identity)) => {
+                    *selected = Some(new_identity);
+                    return Ok(AuthRecovery::Retry);
+                }
+                Ok(None) => continue,
+                Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+            },
+            Some("4") => {
+                if let Some(private_file) = &identity.identity.private_key_file {
+                    match keys::unlock_in_agent(private_file) {
+                        Ok(true) => {
+                            if let Some(selected) = selected.as_mut() {
+                                selected.identity.available_through_agent = true;
+                                selected.reference.available_through_agent = true;
+                            }
+                            return Ok(AuthRecovery::Retry);
+                        }
+                        Ok(false) => println!(
+                            "{}",
+                            style::warning(
+                                "The SSH agent did not accept this identity. Check that the agent is running."
+                            )
+                        ),
+                        Err(error) => {
+                            println!("{}: {}", style::error(error.1), style::primary(error.2))
+                        }
+                    }
+                } else {
+                    println!(
+                        "{}",
+                        style::warning(
+                            "This identity has no local private-key file to add to the agent."
+                        )
+                    );
+                }
+            }
+            Some("5") => return Ok(AuthRecovery::Retry),
+            Some("6") => return Ok(AuthRecovery::Edit),
+            _ => return Ok(AuthRecovery::Cancel),
+        }
+    }
+}
+
 pub fn run(root: &std::path::Path, no_animation: bool) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error(
@@ -331,13 +791,24 @@ pub fn run(root: &std::path::Path, no_animation: bool) -> Result<()> {
             return Ok(());
         }
     };
+    let mut selected: Option<SelectedIdentity> = None;
 
     loop {
         let outcome = verify_with_retries(
             || {
-                connection::verify(&details, progressive, true, |key| {
-                    Some(approve_fingerprint(key, &details.host))
-                })
+                if let Some(identity) = &selected {
+                    keys::validate_reference(&identity.reference)
+                        .map_err(|error| ConnectionError::new(error.1, error.2, error.0))?;
+                }
+                connection::verify_with_identity(
+                    &details,
+                    selected
+                        .as_ref()
+                        .map(|identity| identity.identity_file.as_path()),
+                    progressive,
+                    true,
+                    |key| Some(approve_fingerprint(key, &details.host)),
+                )
             },
             wait_for_retry,
             |error| {
@@ -354,8 +825,14 @@ pub fn run(root: &std::path::Path, no_animation: bool) -> Result<()> {
         );
         match outcome {
             RetryOutcome::Verified(verified) => {
-                let profile =
+                let mut profile =
                     config::Profile::verified(&details, verified.info, &verified.host_key);
+                if let Some(identity) = &selected {
+                    profile.authentication = config::Auth::SshKey {
+                        identity_file: Some(identity.identity_file.clone()),
+                        identity: Some(identity.reference.clone()),
+                    };
+                }
                 loop {
                     match config::save_profile(root, profile.clone()) {
                         Ok(()) => {
@@ -456,6 +933,22 @@ pub fn run(root: &std::path::Path, no_animation: bool) -> Result<()> {
                 cancelled();
                 return Ok(());
             }
+            RetryOutcome::Failed(error, _) if error.code == "AUTHENTICATION_FAILED" => {
+                match authentication_recovery(root, &details, &mut selected)? {
+                    AuthRecovery::Retry => continue,
+                    AuthRecovery::Edit => match collect_details(Some(&details)) {
+                        Some(updated) => details = updated,
+                        None => {
+                            cancelled();
+                            return Ok(());
+                        }
+                    },
+                    AuthRecovery::Cancel => {
+                        cancelled();
+                        return Ok(());
+                    }
+                }
+            }
             RetryOutcome::Failed(error, attempts) => match failure_choice(&error, attempts) {
                 Some("retry") => continue,
                 Some("edit") => match collect_details(Some(&details)) {
@@ -474,14 +967,15 @@ pub fn run(root: &std::path::Path, no_animation: bool) -> Result<()> {
     }
 }
 
-pub fn verify_interactively(
+pub fn verify_interactively_with_identity(
     details: &ServerDetails,
+    identity_file: Option<&std::path::Path>,
     progressive: bool,
 ) -> std::result::Result<connection::VerifiedServer, ConnectionError> {
     loop {
         match verify_with_retries(
             || {
-                connection::verify(details, progressive, true, |key| {
+                connection::verify_with_identity(details, identity_file, progressive, true, |key| {
                     Some(approve_fingerprint(key, &details.host))
                 })
             },

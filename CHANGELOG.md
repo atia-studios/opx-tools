@@ -7,5 +7,6 @@
 - Phase 1.3 permanent local server profiles, locked/atomic registry updates, cached management dashboard, verified SSH terminal, connection testing/refresh, safe edits and local-only removal.
 - Phase 1.3.1 synchronous prompt input and direct inherited terminal ownership for SSH sessions, explicit OpenSSH escape instructions, and accurate session-close review behavior.
 - Phase 1.3.2 field-specific server editing, local-only atomic renames, and verified endpoint updates with preserved profile state on failure.
+- Phase 1.4 SSH public-identity discovery, dedicated Ed25519 generation, explicit per-profile identity selection, native OpenSSH password authorization, manual provider-console authorization, and selected-key verification.
 - Per-user local-binary installers, reversible PATH integration and configuration-preserving uninstallers.
-- Native build/test workflows. SSH key management and background connection management remain unimplemented.
+- Native build/test workflows and a reusable, localhost-only Ubuntu/OpenSSH Docker fixture for Linux authorization integration testing. Docker is test-only, not an application dependency; the fixture still requires owner-started Docker Desktop and has not yet been run. Phase 1.5 background connection management remains unimplemented.

@@ -154,7 +154,7 @@ with tempfile.TemporaryDirectory() as home:
         "host": "example.invalid",
         "port": 22,
         "username": "root",
-        "authentication": {"type": "ssh_key", "identity_file": "unused"},
+        "authentication": {"type": "ssh_key"},
         "connection": {"auto_connect": False, "auto_reconnect": True, "keepalive_seconds": 30},
     }
     with open(registry, "w", encoding="utf-8") as file:
@@ -171,7 +171,7 @@ with tempfile.TemporaryDirectory() as home:
             (select_prompt, b"2\n"),
             (b"IP address or hostname [example.invalid]:", b"\n"),
             (select_prompt, b"5\n"),
-            (select_prompt, b"6\n"),
+            (select_prompt, b"7\n"),
             (select_prompt, b"5\n"),
         ],
         [
@@ -203,7 +203,7 @@ with tempfile.TemporaryDirectory() as home:
             (b"Select an option:", b"2\n"),
             (b"Select an option:", b"3\n"),
             (select_prompt, b"5\n"),
-            (select_prompt, b"6\n"),
+            (select_prompt, b"7\n"),
             (select_prompt, b"5\n"),
         ],
         [b"The server refused the connection.", b"Cancel and keep the existing profile"],
@@ -216,17 +216,17 @@ with tempfile.TemporaryDirectory() as home:
     assert saved_profile["id"] == profile["id"]
     session(
         home,
-        [(select_prompt, b"1\n"), (select_prompt, b"6\n"), (select_prompt, b"5\n")],
-        [b"Open SSH terminal", b"Last retrieved unavailable", b"Authentication:", b"[6] Back to dashboard"],
+        [(select_prompt, b"1\n"), (select_prompt, b"7\n"), (select_prompt, b"5\n")],
+        [b"Open SSH terminal", b"Last retrieved unavailable", b"Authentication:", b"[7] Back to dashboard"],
     )
     session(
         home,
-        [(select_prompt, b"1\n"), (select_prompt, b"5\n"), (b"Confirm removal? [y/N]:", b"\n"), (select_prompt, b"6\n"), (select_prompt, b"5\n")],
+        [(select_prompt, b"1\n"), (select_prompt, b"6\n"), (b"Confirm removal? [y/N]:", b"\n"), (select_prompt, b"7\n"), (select_prompt, b"5\n")],
         [b"This removes only the local profile", b"YOUR SERVERS (1)"],
     )
     session(
         home,
-        [(select_prompt, b"1\n"), (select_prompt, b"5\n"), (b"Confirm removal? [y/N]:", b"y\n"), (b"Press Enter to return to the main menu...", b"\n"), (select_prompt, b"2\n")],
+        [(select_prompt, b"1\n"), (select_prompt, b"6\n"), (b"Confirm removal? [y/N]:", b"y\n"), (b"Press Enter to return to the main menu...", b"\n"), (select_prompt, b"2\n")],
         [b"Server profile removed.", b"Welcome to OPX Connect!"],
     )
     with open(registry, encoding="utf-8") as file:
@@ -440,6 +440,8 @@ esac
             (b"MOCK SSH READY", b"\x01" + typing),
             (b"Press Enter to return to server management...", b"\n"),
             (select_prompt, b"6\n"),
+            (b"Confirm removal? [y/N]:", b"n\n"),
+            (select_prompt, b"7\n"),
             (select_prompt, b"5\n"),
         ],
         [

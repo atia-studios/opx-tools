@@ -63,10 +63,12 @@ fn verify_identity(
     }
 }
 
-pub fn open_ssh_session(
+pub fn open_ssh_session_with_identity(
     details: &ServerDetails,
+    identity_file: Option<&std::path::Path>,
     mut approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
 ) -> Result<std::process::ExitStatus, ConnectionError> {
+    ssh::validate_identity_file(identity_file)?;
     terminal::run_stage(
         "Connection details validated",
         || connectivity::validate(details),
@@ -115,15 +117,63 @@ pub fn open_ssh_session(
             13,
         )
     })?;
-    ssh::interactive_session(details, &trust)
+    if identity_file.is_some() {
+        ssh::interactive_session_with_identity(details, &trust, identity_file)
+    } else {
+        ssh::interactive_session(details, &trust)
+    }
+}
+
+pub fn authorize_public_key(
+    details: &ServerDetails,
+    public_key_line: &str,
+    mut approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
+) -> Result<bool, ConnectionError> {
+    terminal::run_stage(
+        "Connection details validated",
+        || connectivity::validate(details),
+        false,
+        true,
+    )?;
+    let addresses = terminal::run_stage(
+        "Hostname resolved",
+        || connectivity::resolve(&details.host, details.port),
+        false,
+        true,
+    )?;
+    terminal::run_stage(
+        "Server reachable",
+        || connectivity::check_tcp(&addresses),
+        false,
+        true,
+    )?;
+    let host_keys = terminal::run_stage(
+        "SSH service responding",
+        || ssh::scan_keys(details),
+        false,
+        true,
+    )?;
+    let (_, trust) = verify_identity(details, &host_keys, false, true, &mut approve_unknown)?;
+    ssh::authorize_public_key_with_password(details, &trust, public_key_line)
 }
 
 pub fn verify(
     details: &ServerDetails,
     progressive: bool,
     human: bool,
+    approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
+) -> Result<VerifiedServer, ConnectionError> {
+    verify_with_identity(details, None, progressive, human, approve_unknown)
+}
+
+pub fn verify_with_identity(
+    details: &ServerDetails,
+    identity_file: Option<&std::path::Path>,
+    progressive: bool,
+    human: bool,
     mut approve_unknown: impl FnMut(&HostKey) -> Option<bool>,
 ) -> Result<VerifiedServer, ConnectionError> {
+    ssh::validate_identity_file(identity_file)?;
     if human {
         terminal::connection_header(
             &details.name,
@@ -160,7 +210,11 @@ pub fn verify(
         verify_identity(details, &keys, progressive, human, &mut approve_unknown)?;
     let auth_name = "Authenticating with SSH";
     let auth_started = terminal::begin_check(auth_name, progressive, human);
-    let authentication = ssh::authenticate(details, &trust);
+    let authentication = if identity_file.is_some() {
+        ssh::authenticate_with_identity(details, &trust, identity_file)
+    } else {
+        ssh::authenticate(details, &trust)
+    };
     let authenticated = authentication.is_ok();
     let identity_verified = authenticated
         || authentication
@@ -181,13 +235,25 @@ pub fn verify(
     }
     terminal::run_stage(
         "Remote command execution verified",
-        || ssh::verify_remote_command(details, &trust),
+        || {
+            if identity_file.is_some() {
+                ssh::verify_remote_command_with_identity(details, &trust, identity_file)
+            } else {
+                ssh::verify_remote_command(details, &trust)
+            }
+        },
         progressive,
         human,
     )?;
     let info = terminal::run_stage(
         "Server information retrieved",
-        || ssh::retrieve_info(details, &trust),
+        || {
+            if identity_file.is_some() {
+                ssh::retrieve_info_with_identity(details, &trust, identity_file)
+            } else {
+                ssh::retrieve_info(details, &trust)
+            }
+        },
         progressive,
         human,
     )?;

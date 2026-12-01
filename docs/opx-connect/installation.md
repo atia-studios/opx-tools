@@ -79,3 +79,13 @@ For a prebuilt release omit Cargo and use an authenticated expected digest inste
 
 The previous acceptance reports do not substitute for a new real-server test. Do not contact unrelated infrastructure or alter production SSH configuration for automated testing. See [verification](verification.md) for platform and integration evidence. Uninstallation preserves the config directory and approved OpenSSH `known_hosts` entries.
 
+## Phase 1.4 SSH access acceptance
+
+Run `opx-connect`, select **Setup**, and provide an endpoint you own or are authorized to test. Existing SSH access continues without forcing key creation. If authentication is rejected, select an existing local/agent identity or generate an Ed25519 identity. For a protected key, `ssh-keygen` owns the passphrase prompt; for an unencrypted key, OPX requires a separate explicit confirmation. Verify any new server fingerprint using your provider console or another trusted source before approving it.
+
+Automatic public-key authorization is an explicit choice and requires the server to permit password SSH. Enter the server password only in the native OpenSSH prompt. Otherwise use the manual instructions: the `authorized_keys` installation command is intended to be copied and run **inside the remote provider console**, not on the local Mac. OPX never transmits a private key. After either method, OPX verifies authentication with the selected identity before completing setup. Authorization can remain on the server if later verification or local saving fails; OPX intentionally does not remove it automatically.
+
+To inspect or generate local identities, use Settings → Manage SSH keys, or `opx-connect keys list`. Removing a server profile does not delete local SSH keys or revoke server authorization. Test with a disposable or otherwise safe account/server; do not disable existing access or modify production SSH daemon policy.
+
+For controlled Linux authorization testing, see [`tools/opx-connect/tests/linux-ssh/README.md`](../../tools/opx-connect/tests/linux-ssh/README.md). It requires Docker Desktop started by the developer and confines the test server to localhost port 2222. Use its isolated test `HOME` and unset `SSH_AUTH_SOCK`; do not point the test binary at your normal registry, agent or keys. The fixture has not been run until the Docker engine is available and the actual flows are exercised.
+

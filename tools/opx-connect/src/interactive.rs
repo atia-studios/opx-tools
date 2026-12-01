@@ -1,5 +1,5 @@
 use crate::{
-    cli, config, connection, connectivity, error::Result, input, server_info, setup, style,
+    cli, config, connection, connectivity, error::Result, input, keys, server_info, setup, style,
 };
 use std::{
     io::{self, IsTerminal, Write},
@@ -139,14 +139,53 @@ fn status_label(profile: &config::Profile) -> String {
     }
 }
 
+fn ssh_keys_menu(root: &Path) -> Result<()> {
+    loop {
+        println!(
+            "\n{}\n\n{}\n{}\n{}\n{}",
+            style::brand("OPX CONNECT — SSH KEYS"),
+            style::option("[1] View available SSH keys"),
+            style::option("[2] Create a new SSH key"),
+            style::option("[3] Import an existing SSH identity reference"),
+            style::option("[4] Back")
+        );
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        match input::read_line().as_deref().map(str::trim) {
+            Some("1") => {
+                if let Err(error) = cli::run_keys(root, cli::KeysAction::List { json: false }, true)
+                {
+                    println!("{}: {}", style::error(error.1), style::primary(error.2));
+                }
+                let _ = wait_for_menu()?;
+            }
+            Some("2") => {
+                if let Err(error) = cli::run_keys(root, cli::KeysAction::Generate, true) {
+                    println!("{}: {}", style::error(error.1), style::primary(error.2));
+                }
+                let _ = wait_for_menu()?;
+            }
+            Some("3") => {
+                if let Err(error) = cli::run_keys(root, cli::KeysAction::AddReference, true) {
+                    println!("{}: {}", style::error(error.1), style::primary(error.2));
+                }
+                let _ = wait_for_menu()?;
+            }
+            Some("4") | None => return Ok(()),
+            _ => println!("{}", style::warning("Choose 1, 2, 3 or 4.")),
+        }
+    }
+}
+
 fn settings_menu(root: &Path) -> Result<()> {
     loop {
         println!(
-            "\n{}\n\n{}\n{}\n{}",
+            "\n{}\n\n{}\n{}\n{}\n{}",
             style::brand("OPX CONNECT — SETTINGS"),
             style::option("[1] View configuration"),
             style::option("[2] View configuration directory"),
-            style::option("[3] Back to dashboard")
+            style::option("[3] Manage SSH keys"),
+            style::option("[4] Back to dashboard")
         );
         print!("{} ", style::primary("Select an option:"));
         io::stdout().flush()?;
@@ -164,8 +203,9 @@ fn settings_menu(root: &Path) -> Result<()> {
                 );
                 let _ = wait_for_menu()?;
             }
-            Some("3") | None => return Ok(()),
-            _ => println!("{}", style::warning("Choose 1, 2 or 3.")),
+            Some("3") => ssh_keys_menu(root)?,
+            Some("4") | None => return Ok(()),
+            _ => println!("{}", style::warning("Choose 1, 2, 3 or 4.")),
         }
     }
 }
@@ -215,7 +255,7 @@ pub fn display_info(profile: &config::Profile) {
             "Available storage:",
             server_info::format_bytes(info.and_then(|value| value.root_filesystem_available_bytes)),
         ),
-        ("Authentication:", "SSH public key".into()),
+        ("Authentication:", safe(&authentication_label(profile))),
     ];
     for (label, value) in fields {
         println!("{:<20} {}", style::primary(label), style::primary(&value));
@@ -435,8 +475,13 @@ fn edit_profile(root: &Path, mut profile: config::Profile) -> Result<()> {
             continue;
         }
 
+        replacement.authentication.validate_selected_identity()?;
         loop {
-            match setup::verify_interactively(&replacement.details(), true) {
+            match setup::verify_interactively_with_identity(
+                &replacement.details(),
+                replacement.authentication.selected_identity_file(),
+                true,
+            ) {
                 Ok(verified) => {
                     let timestamp = config::now_timestamp();
                     replacement.verification.status = "verified".into();
@@ -505,6 +550,202 @@ fn confirm_remove(name: &str) -> bool {
     input::read_line().is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
 }
 
+fn authentication_label(profile: &config::Profile) -> String {
+    match &profile.authentication {
+        config::Auth::SshKey {
+            identity: Some(identity),
+            ..
+        } => format!(
+            "SSH public key — {} {}",
+            identity.algorithm, identity.public_key_fingerprint
+        ),
+        config::Auth::SshKey {
+            identity: None,
+            identity_file: Some(path),
+        } => format!(
+            "Explicit SSH identity — {} (fingerprint unknown)",
+            safe(&path.display().to_string())
+        ),
+        config::Auth::SshKey {
+            identity: None,
+            identity_file: None,
+        } => "OpenSSH default identities (exact authenticated key unknown)".into(),
+    }
+}
+
+fn ssh_access_menu(root: &Path, id: uuid::Uuid) -> Result<()> {
+    loop {
+        let Some(profile) = selected_profile(root, id)? else {
+            return Ok(());
+        };
+        println!(
+            "\n{}\n\n{} {}\n{} {}\n\n{}\n{}\n{}\n{}\n{}",
+            style::brand("OPX CONNECT — SSH ACCESS"),
+            style::primary("Server:"),
+            style::primary(&safe(&profile.name)),
+            style::primary("Authentication:"),
+            style::secondary(&safe(&authentication_label(&profile))),
+            style::option("[1] Test current SSH identity"),
+            style::option("[2] Select a different SSH identity"),
+            style::option("[3] Authorize another SSH key"),
+            style::option("[4] View current public key"),
+            style::option("[5] Back to server management")
+        );
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        match input::read_line().as_deref().map(str::trim) {
+            Some("1") => {
+                profile.authentication.validate_selected_identity()?;
+                let result = setup::verify_interactively_with_identity(
+                    &profile.details(),
+                    profile.authentication.selected_identity_file(),
+                    true,
+                );
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.code == "OPERATION_CANCELLED")
+                {
+                    println!(
+                        "{}",
+                        style::secondary(
+                            "Verification cancelled; saved settings were not changed."
+                        )
+                    );
+                } else if let Err(error) = update_verification(root, &profile, result) {
+                    println!("{}: {}", style::error(error.1), style::primary(error.2));
+                }
+                let _ = wait_for_server()?;
+            }
+            Some("2") => {
+                let Some((reference, identity_file, _identity)) =
+                    setup::select_identity_for_management(root)?
+                else {
+                    continue;
+                };
+                keys::validate_reference(&reference)?;
+                match setup::verify_interactively_with_identity(
+                    &profile.details(),
+                    Some(&identity_file),
+                    true,
+                ) {
+                    Ok(verified) => {
+                        let mut replacement = profile.clone();
+                        replacement.authentication = config::Auth::SshKey {
+                            identity_file: Some(identity_file),
+                            identity: Some(reference),
+                        };
+                        let timestamp = config::now_timestamp();
+                        replacement.verification.status = "verified".into();
+                        replacement.verification.last_attempt_at = Some(timestamp.clone());
+                        replacement.verification.last_success_at = Some(timestamp.clone());
+                        replacement.verification.host_key_type = Some(verified.host_key.key_type);
+                        replacement.verification.host_key_fingerprint =
+                            Some(verified.host_key.fingerprint);
+                        let mut info = verified.info;
+                        info.retrieved_at = Some(timestamp);
+                        replacement.server_info = Some(info);
+                        config::replace_profile(root, &profile, replacement)?;
+                        println!(
+                            "{}",
+                            style::success("[PASS] Selected SSH identity verified and saved.")
+                        );
+                    }
+                    Err(error) => println!(
+                        "{} {}",
+                        style::error("[FAIL]"),
+                        style::primary(error.message)
+                    ),
+                }
+                let _ = wait_for_server()?;
+            }
+            Some("3") => {
+                let Some((reference, identity_file, identity)) =
+                    setup::select_identity_for_management(root)?
+                else {
+                    continue;
+                };
+                keys::validate_reference(&reference)?;
+                println!(
+                    "{}",
+                    style::secondary(
+                        "OPX will add only this public key to the selected SSH user's authorized-key list."
+                    )
+                );
+                print!("{} ", style::warning("Continue? [y/N]:"));
+                io::stdout().flush()?;
+                if input::read_line().is_some_and(|line| line.trim().eq_ignore_ascii_case("y")) {
+                    match connection::authorize_public_key(
+                        &profile.details(),
+                        &identity.public_key_line,
+                        |key| Some(setup::confirm_unknown_key(key, &profile.host)),
+                    ) {
+                        Ok(already_present) => {
+                            match setup::verify_interactively_with_identity(
+                                &profile.details(),
+                                Some(&identity_file),
+                                true,
+                            ) {
+                                Ok(_) => println!(
+                                    "{}",
+                                    style::success(if already_present {
+                                        "[PASS] This selected SSH key is authorized and successfully verified."
+                                    } else {
+                                        "[PASS] The selected SSH key was authorized and successfully verified."
+                                    })
+                                ),
+                                Err(error) => println!(
+                                    "{}\n{}",
+                                    style::error("[FAIL] The selected key did not authenticate."),
+                                    style::warning(&format!(
+                                        "{} The public key may already have been installed; OPX did not remove or alter it.",
+                                        error.message
+                                    ))
+                                ),
+                            }
+                        }
+                        Err(error) => println!(
+                            "{}\n{}",
+                            style::error(&format!("[FAIL] {}", error.message)),
+                            style::warning(
+                                "If the connection ended during authorization, the public key may already be installed; OPX will not remove it automatically."
+                            )
+                        ),
+                    }
+                }
+                let _ = wait_for_server()?;
+            }
+            Some("4") => {
+                if let config::Auth::SshKey {
+                    identity: Some(identity),
+                    ..
+                } = &profile.authentication
+                {
+                    match std::fs::read_to_string(&identity.public_key_file) {
+                        Ok(public_key) => println!(
+                            "{}",
+                            style::primary(&public_key.trim().escape_default().to_string())
+                        ),
+                        Err(_) => println!(
+                            "{}",
+                            style::warning("The referenced public-key file is unavailable.")
+                        ),
+                    }
+                } else {
+                    println!(
+                        "{}",
+                        style::secondary(
+                            "The exact key used by OpenSSH's default identity selection is unknown."
+                        )
+                    );
+                }
+                let _ = wait_for_server()?;
+            }
+            Some("5") | None => return Ok(()),
+            _ => println!("{}", style::warning("Choose an option from 1 to 5.")),
+        }
+    }
+}
+
 fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
     loop {
         let Some(profile) = selected_profile(root, id)? else {
@@ -512,13 +753,14 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
         };
         display_info(&profile);
         println!(
-            "\n{}\n{}\n{}\n{}\n{}\n{}",
+            "\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             style::option("[1] Open SSH terminal"),
             style::option("[2] Test connection"),
             style::option("[3] Refresh server information"),
             style::option("[4] Edit server details"),
-            style::option("[5] Remove server"),
-            style::option("[6] Back to dashboard")
+            style::option("[5] Manage SSH access"),
+            style::option("[6] Remove server"),
+            style::option("[7] Back to dashboard")
         );
         print!("{} ", style::primary("Select an option:"));
         io::stdout().flush()?;
@@ -527,9 +769,12 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
         };
         match choice.trim() {
             "1" => {
-                match connection::open_ssh_session(&profile.details(), |key| {
-                    Some(setup::confirm_unknown_key(key, &profile.host))
-                }) {
+                profile.authentication.validate_selected_identity()?;
+                match connection::open_ssh_session_with_identity(
+                    &profile.details(),
+                    profile.authentication.selected_identity_file(),
+                    |key| Some(setup::confirm_unknown_key(key, &profile.host)),
+                ) {
                     Ok(status) if status.success() => {
                         println!("{}", style::success("[PASS] SSH session closed."));
                     }
@@ -553,7 +798,12 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                 let _ = wait_for_server()?;
             }
             "2" | "3" => {
-                let outcome = setup::verify_interactively(&profile.details(), true);
+                profile.authentication.validate_selected_identity()?;
+                let outcome = setup::verify_interactively_with_identity(
+                    &profile.details(),
+                    profile.authentication.selected_identity_file(),
+                    true,
+                );
                 if outcome
                     .as_ref()
                     .is_err_and(|error| error.code == "OPERATION_CANCELLED")
@@ -583,7 +833,8 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                     let _ = wait_for_menu()?;
                 }
             }
-            "5" => {
+            "5" => ssh_access_menu(root, id)?,
+            "6" => {
                 if confirm_remove(&profile.name) {
                     if let Err(error) = config::remove_profile(root, &profile) {
                         eprintln!(
@@ -599,8 +850,8 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                     }
                 }
             }
-            "6" => return Ok(()),
-            _ => println!("{}", style::warning("Choose an option from 1 to 6.")),
+            "7" => return Ok(()),
+            _ => println!("{}", style::warning("Choose an option from 1 to 7.")),
         }
     }
 }
@@ -638,12 +889,21 @@ pub fn remove_server_cli(root: &Path, selector: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn ssh_access_cli(root: &Path, selector: &str) -> Result<()> {
+    require_interactive()?;
+    let profile = cli::find_profile(root, selector)?;
+    ssh_access_menu(root, profile.id)
+}
+
 pub fn ssh_server_cli(root: &Path, selector: &str) -> Result<()> {
     require_interactive()?;
     let profile = cli::find_profile(root, selector)?;
-    let status = connection::open_ssh_session(&profile.details(), |key| {
-        Some(setup::confirm_unknown_key(key, &profile.host))
-    })
+    profile.authentication.validate_selected_identity()?;
+    let status = connection::open_ssh_session_with_identity(
+        &profile.details(),
+        profile.authentication.selected_identity_file(),
+        |key| Some(setup::confirm_unknown_key(key, &profile.host)),
+    )
     .map_err(crate::error::Error::from)?;
     if status.success() {
         Ok(())

@@ -85,11 +85,59 @@ pub struct Profile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Auth {
-    SshKey { identity_file: Option<PathBuf> },
+    SshKey {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_file: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<IdentityReference>,
+    },
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityReference {
+    pub identity_id: uuid::Uuid,
+    pub identity_file: PathBuf,
+    pub public_key_file: PathBuf,
+    pub public_key_fingerprint: String,
+    pub algorithm: String,
+    #[serde(default)]
+    pub key_comment: String,
+    #[serde(default)]
+    pub available_through_agent: bool,
+    #[serde(default)]
+    pub managed_by_opx: bool,
+}
+
+impl Auth {
+    pub fn selected_identity_file(&self) -> Option<&Path> {
+        match self {
+            Self::SshKey {
+                identity_file,
+                identity,
+            } => identity
+                .as_ref()
+                .map(|value| value.identity_file.as_path())
+                .or(identity_file.as_deref()),
+        }
+    }
+
+    pub fn validate_selected_identity(&self) -> Result<()> {
+        if let Self::SshKey {
+            identity: Some(reference),
+            ..
+        } = self
+        {
+            crate::keys::validate_reference(reference)?;
+        }
+        Ok(())
+    }
+}
+
 fn default_auth() -> Auth {
     Auth::SshKey {
         identity_file: None,
+        identity: None,
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1,0 +1,6 @@
+.state
+.git
+README.md
+environment.sh
+compose.yaml
+.dockerignore

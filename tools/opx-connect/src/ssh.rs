@@ -4,7 +4,7 @@ use crate::{
 };
 use std::{
     fs,
-    io::Read,
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -660,13 +660,38 @@ fn quote_config_value(path: &Path) -> String {
     format!("UserKnownHostsFile=\"{text}\"")
 }
 
-fn ssh_args(details: &ServerDetails, trust: &TrustStore, remote_command: &str) -> Vec<String> {
+pub fn validate_identity_file(identity_file: Option<&Path>) -> Result<(), ConnectionError> {
+    if let Some(path) = identity_file {
+        let valid = fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+        if !valid {
+            return Err(failed(
+                "SSH_IDENTITY_UNAVAILABLE",
+                "The explicitly selected SSH identity file is missing or unsafe. Re-select an available key.",
+                29,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ssh_args(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    remote_command: &str,
+    identity_file: Option<&Path>,
+    password_auth: bool,
+) -> Vec<String> {
     let known_hosts = trust.path();
     let mut args = vec![
         "-F".into(),
         "none".into(),
         "-o".into(),
-        "BatchMode=yes".into(),
+        if password_auth {
+            "BatchMode=no".into()
+        } else {
+            "BatchMode=yes".into()
+        },
         "-o".into(),
         "StrictHostKeyChecking=yes".into(),
         "-o".into(),
@@ -678,11 +703,27 @@ fn ssh_args(details: &ServerDetails, trust: &TrustStore, remote_command: &str) -
         "-o".into(),
         "ConnectTimeout=10".into(),
         "-o".into(),
-        "PreferredAuthentications=publickey".into(),
+        if password_auth {
+            "PreferredAuthentications=password".into()
+        } else {
+            "PreferredAuthentications=publickey".into()
+        },
         "-o".into(),
-        "PasswordAuthentication=no".into(),
+        if password_auth {
+            "PasswordAuthentication=yes".into()
+        } else {
+            "PasswordAuthentication=no".into()
+        },
         "-o".into(),
         "KbdInteractiveAuthentication=no".into(),
+        "-o".into(),
+        if password_auth {
+            "PubkeyAuthentication=no".into()
+        } else {
+            "PubkeyAuthentication=yes".into()
+        },
+        "-o".into(),
+        "NumberOfPasswordPrompts=1".into(),
         "-o".into(),
         "ForwardAgent=no".into(),
         "-o".into(),
@@ -702,6 +743,19 @@ fn ssh_args(details: &ServerDetails, trust: &TrustStore, remote_command: &str) -
         "-l".into(),
         details.username.clone(),
     ];
+    if let Some(identity_file) = identity_file {
+        args.splice(
+            0..0,
+            [
+                "-o".into(),
+                "IdentityFile=none".into(),
+                "-o".into(),
+                "IdentitiesOnly=yes".into(),
+                "-i".into(),
+                identity_file.as_os_str().to_string_lossy().into_owned(),
+            ],
+        );
+    }
     args.push(details.host.clone());
     args.push(remote_command.to_owned());
     args
@@ -801,9 +855,24 @@ fn classify_ssh_error(output: &ProcessOutput, operation: &'static str) -> Connec
 }
 
 pub fn authenticate(details: &ServerDetails, trust: &TrustStore) -> Result<(), ConnectionError> {
+    authenticate_with_identity(details, trust, None)
+}
+
+pub fn authenticate_with_identity(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+) -> Result<(), ConnectionError> {
+    validate_identity_file(identity_file)?;
     let output = run_bounded(
         "ssh",
-        &ssh_args(details, trust, "printf 'OPX_CONNECT_OK\\n'"),
+        &ssh_args(
+            details,
+            trust,
+            "printf 'OPX_CONNECT_OK\\n'",
+            identity_file,
+            false,
+        ),
         AUTH_TIMEOUT,
     )
     .map_err(|error| {
@@ -824,13 +893,130 @@ pub fn authenticate(details: &ServerDetails, trust: &TrustStore) -> Result<(), C
     }
 }
 
+const AUTHORIZE_KEY_COMMAND: &str = r#"umask 077
+alg=${key%% *}
+blob=${key#* }
+case "$alg" in ssh-*|ecdsa-*|sk-*) ;; *) exit 31 ;; esac
+case "$blob" in ''|*[!A-Za-z0-9+/=]*) exit 31 ;; esac
+d=$HOME/.ssh
+f=$d/authorized_keys
+[ ! -L "$d" ] || exit 32
+if [ ! -d "$d" ]; then mkdir -m 700 "$d" || exit 33; fi
+[ ! -L "$f" ] || exit 32
+if [ ! -e "$f" ]; then (umask 077; : > "$f") || exit 33; fi
+[ -f "$f" ] || exit 32
+lock=$d/.opx-connect-authorized-keys.lock
+n=0
+while ! mkdir "$lock" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 10 ] || exit 34; sleep 1; done
+trap 'status=$?; rmdir "$lock" 2>/dev/null; exit "$status"' EXIT
+trap 'exit 35' HUP INT TERM
+if awk -v a="$alg" -v k="$blob" '{ for (i=1; i<NF; i++) if ($i==a && $(i+1)==k) { found=1; exit } } END { exit !found }' "$f"; then
+  exit 40
+else
+  printf '%s\n' "$key" >> "$f" || exit 33
+  exit 0
+fi"#;
+
+pub fn authorize_public_key_with_password(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    public_key_line: &str,
+) -> Result<bool, ConnectionError> {
+    if !io::stdin().is_terminal() {
+        return Err(failed(
+            "INTERACTIVE_TERMINAL_REQUIRED",
+            "Password-based key authorization requires a terminal so OpenSSH can securely prompt for the server password.",
+            2,
+        ));
+    }
+    let Some((algorithm, encoded, _)) = crate::keys::parse_public_key(public_key_line) else {
+        return Err(failed(
+            "SSH_IDENTITY_INVALID",
+            "The selected public key is malformed.",
+            29,
+        ));
+    };
+    let key = format!("{algorithm} {encoded}");
+    let remote_command = format!("key='{key}'; {AUTHORIZE_KEY_COMMAND}");
+    let args = ssh_args(details, trust, &remote_command, None, true);
+    eprintln!(
+        "Enter your server password only in the native OpenSSH prompt. OPX does not receive or store it."
+    );
+    let mut child = Command::new("ssh")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|_| {
+            failed(
+                "SSH_NOT_AVAILABLE",
+                "The OpenSSH client could not be started.",
+                14,
+            )
+        })?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < Duration::from_secs(120) => {
+                thread::sleep(POLL_INTERVAL)
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failed(
+                    "AUTHENTICATION_TIMEOUT",
+                    "Password-based SSH authorization timed out and was terminated.",
+                    20,
+                ));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(failed(
+                    "UNKNOWN_CONNECTION_ERROR",
+                    "The SSH authorization process could not be monitored.",
+                    13,
+                ));
+            }
+        }
+    };
+    if status.success() {
+        Ok(false)
+    } else if status.code() == Some(40) {
+        Ok(true)
+    } else {
+        Err(failed(
+            "REMOTE_AUTHORIZATION_FAILED",
+            "OpenSSH could not authorize the selected key. Password authentication may be disabled, the password may be incorrect, or the remote account may not permit key installation.",
+            30,
+        ))
+    }
+}
+
 pub fn verify_remote_command(
     details: &ServerDetails,
     trust: &TrustStore,
 ) -> Result<(), ConnectionError> {
+    verify_remote_command_with_identity(details, trust, None)
+}
+
+pub fn verify_remote_command_with_identity(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+) -> Result<(), ConnectionError> {
+    validate_identity_file(identity_file)?;
     let output = run_bounded(
         "ssh",
-        &ssh_args(details, trust, "printf 'OPX_REMOTE_COMMAND_OK\\n'"),
+        &ssh_args(
+            details,
+            trust,
+            "printf 'OPX_REMOTE_COMMAND_OK\\n'",
+            identity_file,
+            false,
+        ),
         INFO_TIMEOUT,
     )
     .map_err(|error| {
@@ -851,8 +1037,12 @@ pub fn verify_remote_command(
     }
 }
 
-fn interactive_ssh_args(details: &ServerDetails, trust: &TrustStore) -> Vec<String> {
-    let mut args = ssh_args(details, trust, "");
+fn interactive_ssh_args(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+) -> Vec<String> {
+    let mut args = ssh_args(details, trust, "", identity_file, false);
     args.pop();
     args.splice(0..0, ["-tt".into(), "-e".into(), "~".into()]);
     args
@@ -862,8 +1052,17 @@ pub fn interactive_session(
     details: &ServerDetails,
     trust: &TrustStore,
 ) -> Result<std::process::ExitStatus, ConnectionError> {
+    interactive_session_with_identity(details, trust, None)
+}
+
+pub fn interactive_session_with_identity(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+) -> Result<std::process::ExitStatus, ConnectionError> {
+    validate_identity_file(identity_file)?;
     use std::process::Stdio;
-    let args = interactive_ssh_args(details, trust);
+    let args = interactive_ssh_args(details, trust, identity_file);
     let status = Command::new("ssh")
         .args(args)
         .stdin(Stdio::inherit())
@@ -884,9 +1083,18 @@ pub fn retrieve_info(
     details: &ServerDetails,
     trust: &TrustStore,
 ) -> Result<server_info::ServerInfo, ConnectionError> {
+    retrieve_info_with_identity(details, trust, None)
+}
+
+pub fn retrieve_info_with_identity(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+) -> Result<server_info::ServerInfo, ConnectionError> {
+    validate_identity_file(identity_file)?;
     let output = run_bounded(
         "ssh",
-        &ssh_args(details, trust, REMOTE_INFO_COMMAND),
+        &ssh_args(details, trust, REMOTE_INFO_COMMAND, identity_file, false),
         INFO_TIMEOUT,
     )
     .map_err(|error| {
@@ -1063,7 +1271,7 @@ mod tests {
             fs::read_to_string(trust.path()).unwrap(),
             "example.test ssh-rsa AQID\n"
         );
-        let args = ssh_args(&details, &trust, "fixed");
+        let args = ssh_args(&details, &trust, "fixed", None, false);
         assert!(
             args.iter()
                 .any(|arg| { arg == "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256,ssh-rsa" })
@@ -1086,7 +1294,7 @@ mod tests {
             path,
             key_algorithm: "ssh-ed25519".into(),
         };
-        let args = ssh_args(&details, &trust, "fixed");
+        let args = ssh_args(&details, &trust, "fixed", None, false);
         assert!(args.windows(2).any(|pair| pair == ["-F", "none"]));
         assert!(args.iter().any(|arg| arg == "ForwardAgent=no"));
         assert!(args.iter().any(|arg| arg == "PasswordAuthentication=no"));
@@ -1096,6 +1304,85 @@ mod tests {
             "UserKnownHostsFile=\"/tmp/100%%/known hosts\""
         );
         assert_eq!(args.last().map(String::as_str), Some("fixed"));
+    }
+
+    #[test]
+    fn explicit_identity_disables_unrelated_agent_identities_and_keeps_path_as_one_argument() {
+        let details = ServerDetails {
+            name: "x".into(),
+            host: "example.test".into(),
+            username: "root".into(),
+            port: 22,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let trust_path = directory.path().join("known_hosts");
+        fs::write(&trust_path, "example.test ssh-ed25519 AQID\\n").unwrap();
+        let trust = TrustStore {
+            _directory: directory,
+            path: trust_path,
+            key_algorithm: "ssh-ed25519".into(),
+        };
+        let identity = Path::new("/tmp/key with spaces.pub");
+        let args = ssh_args(&details, &trust, "fixed", Some(identity), false);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-i", "/tmp/key with spaces.pub"])
+        );
+        assert!(args.iter().any(|arg| arg == "IdentitiesOnly=yes"));
+        assert!(args.iter().any(|arg| arg == "IdentityFile=none"));
+        assert!(!args.iter().any(|arg| arg.contains("IdentityAgent=none")));
+    }
+
+    #[test]
+    fn manual_authorization_command_is_limited_to_validated_public_material() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join(".ssh")).unwrap();
+        let identity =
+            crate::keys::generate_in(&home.path().join(".ssh").join("opx"), false).unwrap();
+        let command = crate::keys::manual_install_command(&format!(
+            "{} injected;touch /tmp/pwn",
+            identity.public_key_line
+        ))
+        .unwrap();
+        let canonical = crate::keys::canonical_public_key(&identity.public_key_line).unwrap();
+        assert!(command.contains(&format!("key='{}'", canonical)));
+        assert!(command.contains("authorized_keys"));
+        assert!(command.contains("opx-connect-authorized-keys.lock"));
+        assert!(!command.contains("touch"));
+        assert!(!command.contains("private"));
+        assert!(crate::keys::manual_install_command("ssh-ed25519 AAAA;rm -rf /").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_authorization_script_preserves_keys_and_reports_existing_material() {
+        let home = tempfile::tempdir().unwrap();
+        let key_directory = home.path().join("keys");
+        fs::create_dir(&key_directory).unwrap();
+        let selected = crate::keys::generate_in(&key_directory, false).unwrap();
+        let restricted = crate::keys::generate_in(&key_directory, false).unwrap();
+        let ssh_directory = home.path().join(".ssh");
+        fs::create_dir(&ssh_directory).unwrap();
+        let existing = format!("from=\"10.0.0.0/8\" {}", restricted.public_key_line);
+        let authorized = ssh_directory.join("authorized_keys");
+        fs::write(&authorized, format!("{existing}\n")).unwrap();
+        let (algorithm, encoded, _) =
+            crate::keys::parse_public_key(&selected.public_key_line).unwrap();
+        let command = format!("key='{algorithm} {encoded}'; {AUTHORIZE_KEY_COMMAND}");
+        let run = || {
+            Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .env("HOME", home.path())
+                .status()
+                .unwrap()
+        };
+
+        assert_eq!(run().code(), Some(0));
+        assert_eq!(run().code(), Some(40));
+        let result = fs::read_to_string(authorized).unwrap();
+        assert_eq!(result.lines().count(), 2);
+        assert_eq!(result.lines().next(), Some(existing.as_str()));
     }
 
     #[test]
@@ -1115,7 +1402,7 @@ mod tests {
             key_algorithm: "ssh-ed25519".into(),
         };
 
-        let args = interactive_ssh_args(&details, &trust);
+        let args = interactive_ssh_args(&details, &trust, None);
         assert!(args.windows(2).any(|pair| pair == ["-tt", "-e"]));
         assert!(args.windows(2).any(|pair| pair == ["-e", "~"]));
         assert_eq!(args.last().map(String::as_str), Some("example.test"));

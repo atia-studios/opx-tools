@@ -6,6 +6,7 @@ mod doctor;
 mod error;
 mod input;
 mod interactive;
+mod keys;
 mod output;
 mod paths;
 mod server_info;
@@ -120,6 +121,52 @@ fn main() -> ExitCode {
                 }),
             )
             .into(),
+            cli::Action::Keys { action } => {
+                let json = matches!(
+                    &action,
+                    cli::KeysAction::List { json: true } | cli::KeysAction::Info { json: true, .. }
+                );
+                output::finish(
+                    "keys",
+                    json,
+                    paths::root().and_then(|root| cli::run_keys(&root, action, !json)),
+                )
+                .into()
+            }
+            cli::Action::Auth { action } => match action {
+                cli::AuthAction::Status { server_id, json } => output::finish(
+                    "auth status",
+                    json,
+                    paths::root().and_then(|root| cli::run_auth_status(&root, &server_id, !json)),
+                )
+                .into(),
+                cli::AuthAction::Test { server_id, json } => {
+                    let interactive = !json && stdin_terminal && stdout_terminal;
+                    output::finish(
+                        "auth test",
+                        json,
+                        paths::root().and_then(|root| {
+                            cli::run_profile_test(
+                                &root,
+                                &server_id,
+                                !json && stdout_terminal,
+                                !json && stdin_terminal && stdout_terminal,
+                                interactive,
+                            )
+                        }),
+                    )
+                    .into()
+                }
+                cli::AuthAction::Configure { server_id } => output::finish(
+                    "auth configure",
+                    false,
+                    paths::root().and_then(|root| {
+                        interactive::ssh_access_cli(&root, &server_id)
+                            .map(|_| serde_json::Value::Null)
+                    }),
+                )
+                .into(),
+            },
             action => {
                 let (name, json) = action.args();
                 let progressive = name == "doctor"

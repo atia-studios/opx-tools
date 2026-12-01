@@ -1,6 +1,6 @@
 # OPX tools
 
-Public-tool workspace, prepared locally for owner review. Its first tool, **OPX Connect 0.1.0**, provides installation/configuration, local diagnostics, onboarding and session-only native OpenSSH verification of the user's own Linux server. It does not persist server profiles, manage SSH keys, start a daemon or integrate with OPX Storage. [Architecture and phase boundaries](docs/opx-connect/architecture.md).
+Public-tool workspace, prepared locally for owner review. Its first tool, **OPX Connect 0.1.0**, provides installation/configuration, local diagnostics, a persistent server dashboard and guided native OpenSSH key-based access for the user's own Linux server. It does not start a daemon or integrate with OPX Storage. [Architecture and phase boundaries](docs/opx-connect/architecture.md).
 
 ## Try it
 
@@ -15,7 +15,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 
 Unix installer integration tests: `bash tools/opx-connect/tests/install-unix.sh target/release/opx-connect`. Windows: `./tools/opx-connect/tests/install-windows.ps1 -Binary target/release/opx-connect.exe` (temporary profile; no user PATH write).
 
-Run `opx-connect` for registry-derived onboarding/management, `opx-connect setup` for guided setup, or `opx-connect test --host HOST --username USER --port 22` for direct verification. Existing commands remain: `init`, `status`, `list`, `doctor`, `config path`, `config show`. The direct test also supports `--json` and `--no-animation`; unknown hosts are never auto-trusted. Configuration: `~/.opx/config` or `%USERPROFILE%\.opx\config`. Uninstall with `bash installers/uninstall.sh` or `./installers/uninstall.ps1`; configuration and SSH data remain intact. [JSON/exit contract](docs/opx-connect/cli-contract.md) · [File schemas and permissions](docs/opx-connect/configuration.md).
+Run `opx-connect` for registry-derived onboarding/dashboard. Setup can discover or generate SSH keys, authorize only the selected public key with explicit consent, or guide manual provider-console authorization. `opx-connect keys list` inspects public identities and agent listings; `opx-connect test --host HOST --username USER --port 22` remains a direct, non-registering test. Configuration: `~/.opx/config` or `%USERPROFILE%\.opx\config`. Uninstall with `bash installers/uninstall.sh` or `./installers/uninstall.ps1`; profile removal does not delete SSH keys or revoke remote access. [JSON/exit contract](docs/opx-connect/cli-contract.md) · [File schemas and permissions](docs/opx-connect/configuration.md).
 
 [Implementation report, measured performance and verification evidence](docs/opx-connect/verification.md)
 
@@ -31,4 +31,4 @@ The native build matrix requests macOS 15 ARM/Intel, Ubuntu 22.04 x64/ARM64 and 
 
 ## Layout and privacy
 
-`tools/opx-connect` contains the Rust CLI and isolated tests; `installers` contains per-user setup and removal scripts; `docs/opx-connect` contains contracts and acceptance instructions; `.github/workflows` verifies and packages without publishing. No accounts, telemetry, backend calls or persistent network listeners. SSH connections occur only when the user explicitly starts setup/test; credentials are local and server details are not saved in Phase 1.2. [Security and release trust](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE).
+`tools/opx-connect` contains the Rust CLI and isolated tests; `tools/opx-connect/tests/linux-ssh` contains an optional Docker-only, localhost-bound Ubuntu/OpenSSH integration fixture; `installers` contains per-user setup and removal scripts; `docs/opx-connect` contains contracts and acceptance instructions; `.github/workflows` verifies and packages without publishing. Docker is not an OPX runtime dependency. No accounts, telemetry, backend calls or persistent network listeners. SSH connections occur only when explicitly requested. The local registry stores server details and public identity references, never private keys, passwords or passphrases. [Security and release trust](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE).

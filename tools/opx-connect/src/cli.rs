@@ -3,11 +3,14 @@ use crate::{
     connectivity::ServerDetails,
     doctor,
     error::{Error, Result},
-    paths, setup, style,
+    keys, paths, setup, style,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    io::{self, IsTerminal, Write},
+    path::Path,
+};
 #[derive(Parser)]
 #[command(
     version,
@@ -82,10 +85,51 @@ pub enum Action {
     Ssh {
         server_id: String,
     },
+    Keys {
+        #[command(subcommand)]
+        action: KeysAction,
+    },
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
 
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+}
+#[derive(Subcommand)]
+pub enum AuthAction {
+    Status {
+        server_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Test {
+        server_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Configure {
+        server_id: String,
+    },
+}
+#[derive(Subcommand)]
+pub enum KeysAction {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Generate,
+    AddReference,
+    Info {
+        key_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Public {
+        key_id: String,
     },
 }
 #[derive(Subcommand)]
@@ -130,6 +174,8 @@ impl Action {
             Self::Edit { .. } => ("edit", false),
             Self::Remove { .. } => ("remove", false),
             Self::Ssh { .. } => ("ssh", false),
+            Self::Keys { .. } => ("keys", false),
+            Self::Auth { .. } => ("auth", false),
             Self::Config {
                 action: ConfigAction::Path,
             } => ("config path", false),
@@ -225,10 +271,15 @@ pub fn run_profile_test(
     interactive: bool,
 ) -> Result<Value> {
     let profile = find_profile(root, selector)?;
+    profile.authentication.validate_selected_identity()?;
     let details = profile.details();
-    let outcome = connection::verify(&details, progressive, human, |key| {
-        interactive.then(|| setup::confirm_unknown_key(key, &profile.host))
-    });
+    let outcome = connection::verify_with_identity(
+        &details,
+        profile.authentication.selected_identity_file(),
+        progressive,
+        human,
+        |key| interactive.then(|| setup::confirm_unknown_key(key, &profile.host)),
+    );
     let mut updated = profile.clone();
     updated.verification.last_attempt_at = Some(config::now_timestamp());
     let value = match outcome {
@@ -263,12 +314,209 @@ pub fn run_profile_test(
     Ok(value)
 }
 
+pub fn run_auth_status(root: &Path, selector: &str, human: bool) -> Result<Value> {
+    let profile = find_profile(root, selector)?;
+    let authentication = serde_json::to_value(&profile.authentication).map_err(|_| {
+        Error(
+            3,
+            "CONFIG_INVALID",
+            "The saved SSH authentication reference is invalid.",
+            None,
+        )
+    })?;
+    if human {
+        println!(
+            "{}\\n{} {}",
+            style::brand("OPX CONNECT — SSH ACCESS"),
+            style::primary("Authentication:"),
+            style::secondary(&authentication.to_string().escape_default().to_string())
+        );
+        if let config::Auth::SshKey {
+            identity: None,
+            identity_file: None,
+        } = profile.authentication
+        {
+            println!(
+                "{}",
+                style::secondary(
+                    "OpenSSH default identities are used; the exact authenticated key is not recorded."
+                )
+            );
+        }
+    }
+    Ok(json!({"id": profile.id, "authentication": authentication}))
+}
+
 pub fn run_profile_info(root: &Path, selector: &str, human: bool) -> Result<Value> {
     let profile = find_profile(root, selector)?;
     if human {
         crate::interactive::display_info(&profile);
     }
     Ok(json!({"server":profile}))
+}
+
+fn identity_value(identity: &keys::Identity) -> Value {
+    json!({
+        "id": identity.fingerprint,
+        "algorithm": identity.algorithm,
+        "fingerprint": identity.fingerprint,
+        "comment": identity.comment.escape_default().to_string(),
+        "public_key_file": identity.public_key_file,
+        "private_key_available": identity.private_key_file.is_some(),
+        "agent_available": identity.available_through_agent,
+        "managed_by_opx": identity.managed_by_opx
+    })
+}
+
+fn interactive_terminal() -> Result<()> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(Error(
+            2,
+            "INTERACTIVE_TERMINAL_REQUIRED",
+            "SSH key management requires an interactive terminal.",
+            None,
+        ))
+    }
+}
+
+pub fn run_keys(root: &Path, action: KeysAction, human: bool) -> Result<Value> {
+    match action {
+        KeysAction::List { .. } => {
+            let identities = keys::discover()?;
+            if human {
+                println!("{}", style::brand("OPX CONNECT — SSH KEYS"));
+                if identities.is_empty() {
+                    println!(
+                        "{}",
+                        style::secondary("No usable public SSH identities were found.")
+                    );
+                }
+                for identity in &identities {
+                    println!(
+                        "{}  {}  {}",
+                        style::primary(&identity.algorithm),
+                        style::secondary(&identity.fingerprint),
+                        style::secondary(&identity.comment.escape_default().to_string())
+                    );
+                    println!(
+                        "    {}",
+                        style::secondary(if identity.available_through_agent {
+                            "Available through SSH agent"
+                        } else if identity.private_key_file.is_some() {
+                            "Local identity file"
+                        } else {
+                            "Public key only; matching private identity unavailable"
+                        })
+                    );
+                }
+            }
+            Ok(json!({"identities": identities.iter().map(identity_value).collect::<Vec<_>>()}))
+        }
+        KeysAction::Info { key_id, .. } => {
+            let identity = keys::discover()?
+                .into_iter()
+                .find(|identity| identity.fingerprint == key_id)
+                .ok_or(Error(
+                    25,
+                    "SSH_KEY_NOT_FOUND",
+                    "No available SSH identity matches that fingerprint.",
+                    None,
+                ))?;
+            if human {
+                println!(
+                    "{}",
+                    style::primary(
+                        &serde_json::to_string_pretty(&identity_value(&identity))
+                            .unwrap_or_default()
+                    )
+                );
+            }
+            Ok(identity_value(&identity))
+        }
+        KeysAction::Public { key_id } => {
+            interactive_terminal()?;
+            let identity = keys::discover()?
+                .into_iter()
+                .find(|identity| identity.fingerprint == key_id)
+                .ok_or(Error(
+                    25,
+                    "SSH_KEY_NOT_FOUND",
+                    "No available SSH identity matches that fingerprint.",
+                    None,
+                ))?;
+            println!("{}", identity.public_key_line.escape_default());
+            Ok(Value::Null)
+        }
+        KeysAction::Generate => {
+            interactive_terminal()?;
+            println!(
+                "{}\n\n{}\n{}\n{}",
+                style::brand("OPX CONNECT — SSH KEY SECURITY"),
+                style::primary("A passphrase protects your private key file."),
+                style::option("[1] Protect my key with a passphrase (Recommended)"),
+                style::option("[2] Create a key without a passphrase")
+            );
+            print!("{} ", style::primary("Select 1 or 2, or q to cancel:"));
+            io::stdout().flush()?;
+            let Some(choice) = crate::input::read_line() else {
+                return Ok(Value::Null);
+            };
+            let protected = match choice.trim() {
+                "1" => true,
+                "2" => {
+                    println!(
+                        "{}",
+                        style::warning(
+                            "[WARN] This private key will not be protected by a passphrase. Anyone obtaining it may access servers that authorize it."
+                        )
+                    );
+                    print!(
+                        "{} ",
+                        style::warning("Continue without a passphrase? [y/N]:")
+                    );
+                    io::stdout().flush()?;
+                    if !crate::input::read_line()
+                        .is_some_and(|line| line.trim().eq_ignore_ascii_case("y"))
+                    {
+                        return Ok(Value::Null);
+                    }
+                    false
+                }
+                _ => return Ok(Value::Null),
+            };
+            let identity = keys::generate(protected)?;
+            println!(
+                "{}\n{}\n{}",
+                style::success("SSH key generated and validated."),
+                style::primary(&identity.fingerprint),
+                style::secondary("Use ssh-add to unlock a protected key before connecting.")
+            );
+            Ok(identity_value(&identity))
+        }
+        KeysAction::AddReference => {
+            interactive_terminal()?;
+            print!(
+                "{}\n> ",
+                style::primary(
+                    "Enter the path to an existing SSH private-key file (the matching .pub file must exist):"
+                )
+            );
+            io::stdout().flush()?;
+            let Some(path) = crate::input::read_line() else {
+                return Ok(Value::Null);
+            };
+            let identity = keys::import_reference(Path::new(path.trim()))?;
+            keys::register_reference(root, &identity)?;
+            println!(
+                "{} {}",
+                style::success("Identity reference validated and saved:"),
+                style::primary(&identity.fingerprint)
+            );
+            Ok(identity_value(&identity))
+        }
+    }
 }
 
 pub fn run(name: &str, root: &Path, human: bool, progressive: bool) -> Result<Value> {
