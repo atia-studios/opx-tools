@@ -3,8 +3,8 @@ use crate::{
     server_info,
 };
 use std::{
-    fs,
-    io::{self, IsTerminal, Read},
+    fs::{self, File},
+    io::{self, IsTerminal, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -430,6 +430,267 @@ fn inspect_identity_from(
 
 pub fn trust_store(details: &ServerDetails, key: &HostKey) -> Result<TrustStore, ConnectionError> {
     trust_store_from(details, key, &default_known_hosts())
+}
+
+pub fn manager_trust_store(
+    details: &ServerDetails,
+    expected_fingerprint: Option<&str>,
+) -> Result<TrustStore, ConnectionError> {
+    let (_, entries) =
+        matching_known_keys_from(&details.host, details.port, &default_known_hosts())?;
+    if entries.iter().any(|entry| entry.starts_with("@revoked ")) {
+        return Err(failed(
+            "HOST_KEY_CHANGED",
+            "The server identity is revoked in known_hosts; the background manager will not connect.",
+            18,
+        ));
+    }
+    let trusted = entries
+        .iter()
+        .filter(|entry| !entry.starts_with('@'))
+        .find_map(|entry| {
+            let (key_type, fingerprint) = fingerprint(entry).ok()?;
+            if expected_fingerprint.is_some_and(|expected| expected != fingerprint) {
+                return None;
+            }
+            Some(HostKey {
+                key_type,
+                fingerprint,
+                key_line: entry.clone(),
+            })
+        })
+        .ok_or_else(|| {
+            failed(
+                "HOST_KEY_UNTRUSTED",
+                "No matching, previously approved host key is available in known_hosts. Verify the server identity interactively before connecting.",
+                17,
+            )
+        })?;
+    trust_store(details, &trusted)
+}
+
+pub struct ManagedSsh {
+    child: std::process::Child,
+    reaper: std::process::Child,
+    reaper_stdin: Option<std::process::ChildStdin>,
+    cleaned: bool,
+    trust: TrustStore,
+    identity_file: Option<PathBuf>,
+    control_path: PathBuf,
+    diagnostics: File,
+}
+
+impl ManagedSsh {
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub fn connection_ready(&self, details: &ServerDetails) -> bool {
+        let control_check = [
+            "-F".to_owned(),
+            "none".to_owned(),
+            "-S".to_owned(),
+            self.control_path.to_string_lossy().into_owned(),
+            "-O".to_owned(),
+            "check".to_owned(),
+            "-p".to_owned(),
+            details.port.to_string(),
+            "-l".to_owned(),
+            details.username.clone(),
+            details.host.clone(),
+        ];
+        if !run_bounded("ssh", &control_check, Duration::from_secs(2))
+            .is_ok_and(|output| output.status.success())
+        {
+            return false;
+        }
+
+        let mut probe = ssh_args(
+            details,
+            &self.trust,
+            "printf 'OPX_CONNECT_READY\\n'",
+            self.identity_file.as_deref(),
+            false,
+        );
+        for option in &mut probe {
+            if option == "ControlPath=none" {
+                *option = format!("ControlPath={}", self.control_path.display());
+            }
+        }
+        let authenticated = run_bounded("ssh", &probe, Duration::from_secs(3))
+            .is_ok_and(|output| output.status.success() && output.stdout == b"OPX_CONNECT_READY\\n");
+        authenticated
+            && self.child.try_wait().is_ok_and(|status| status.is_none())
+            && run_bounded("ssh", &control_check, Duration::from_secs(2))
+                .is_ok_and(|output| output.status.success())
+    }
+
+    pub fn startup_error(&mut self) -> ConnectionError {
+        let mut text = Vec::new();
+        let _ = self.diagnostics.seek(SeekFrom::Start(0));
+        let _ = self.diagnostics.by_ref().take(4096).read_to_end(&mut text);
+        let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
+        if text.contains("permission denied") || text.contains("too many authentication failures") {
+            failed(
+                "AUTHENTICATION_FAILED",
+                "The selected SSH identity was not accepted by the server. Unlock or select the configured identity, then retry.",
+                19,
+            )
+        } else if text.contains("remote host identification has changed")
+            || text.contains("host key verification failed")
+        {
+            failed(
+                "HOST_KEY_CHANGED",
+                "The server identity no longer matches the approved host key. Verify it independently before reconnecting.",
+                18,
+            )
+        } else {
+            failed(
+                "CONNECTION_NOT_READY",
+                "The OpenSSH transport did not complete authenticated connection setup.",
+                27,
+            )
+        }
+    }
+
+    pub fn stop(&mut self, _details: &ServerDetails) {
+        self.cleanup();
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaper_stdin.take();
+        let _ = self.reaper.kill();
+        let _ = self.reaper.wait();
+        let _ = fs::remove_file(&self.control_path);
+    }
+}
+
+impl Drop for ManagedSsh {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+pub fn launch_managed_ssh(
+    details: &ServerDetails,
+    identity_file: Option<&Path>,
+    expected_host_fingerprint: Option<&str>,
+    control_path: &Path,
+    keepalive_seconds: u32,
+) -> Result<ManagedSsh, ConnectionError> {
+    validate_identity_file(identity_file)?;
+    let trust = manager_trust_store(details, expected_host_fingerprint)?;
+    let mut args = ssh_args(details, &trust, "", identity_file, false);
+    let _ = args.pop(); // The final empty argument is the interactive-command placeholder.
+    let host = args.pop().ok_or_else(|| {
+        failed(
+            "UNKNOWN_CONNECTION_ERROR",
+            "Could not prepare the SSH manager command.",
+            13,
+        )
+    })?;
+    for option in &mut args {
+        if option == "ControlMaster=no" {
+            *option = "ControlMaster=yes".into();
+        } else if option == "ControlPath=none" {
+            *option = format!("ControlPath={}", control_path.display());
+        }
+    }
+    args.extend([
+        "-M".into(),
+        "-N".into(),
+        "-T".into(),
+        "-o".into(),
+        format!("ControlPath={}", control_path.display()),
+        "-o".into(),
+        "ControlPersist=no".into(),
+        "-o".into(),
+        format!("ServerAliveInterval={}", keepalive_seconds.clamp(1, 300)),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        host,
+    ]);
+    let diagnostics = tempfile::tempfile().map_err(|_| {
+        failed(
+            "UNKNOWN_CONNECTION_ERROR",
+            "Could not prepare private SSH diagnostics.",
+            13,
+        )
+    })?;
+    let child_stderr = diagnostics.try_clone().map_err(|_| {
+        failed(
+            "UNKNOWN_CONNECTION_ERROR",
+            "Could not prepare private SSH diagnostics.",
+            13,
+        )
+    })?;
+    let mut command = Command::new("ssh");
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(child_stderr));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|_| {
+        failed(
+            "SSH_NOT_AVAILABLE",
+            "OpenSSH is unavailable to start the managed connection.",
+            14,
+        )
+    })?;
+    let process_group = child.id().to_string();
+    let reaper_script = "IFS= read -r _ || :; kill -TERM -- -\"$1\" 2>/dev/null || :; kill -KILL -- -\"$1\" 2>/dev/null || :";
+    let mut reaper = match Command::new("/bin/sh")
+        .args(["-c", reaper_script, "opx-connect-reaper", &process_group])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(reaper) => reaper,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failed(
+                "SSH_SUPERVISION_UNAVAILABLE",
+                "A process guardian could not be started for the persistent SSH transport.",
+                27,
+            ));
+        }
+    };
+    let reaper_stdin = reaper.stdin.take();
+    if reaper_stdin.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut reaper = reaper;
+        let _ = reaper.kill();
+        let _ = reaper.wait();
+        return Err(failed(
+            "SSH_SUPERVISION_UNAVAILABLE",
+            "The process guardian did not retain its supervision channel.",
+            27,
+        ));
+    }
+    Ok(ManagedSsh {
+        child,
+        reaper,
+        reaper_stdin,
+        cleaned: false,
+        trust,
+        identity_file: identity_file.map(Path::to_path_buf),
+        control_path: control_path.to_path_buf(),
+        diagnostics,
+    })
 }
 
 pub fn trust_approved_key(
@@ -1060,23 +1321,46 @@ pub fn interactive_session_with_identity(
     trust: &TrustStore,
     identity_file: Option<&Path>,
 ) -> Result<std::process::ExitStatus, ConnectionError> {
+    interactive_session_with_control(details, trust, identity_file, None)
+}
+
+pub fn interactive_session_with_control(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+    control_path: Option<&Path>,
+) -> Result<std::process::ExitStatus, ConnectionError> {
     validate_identity_file(identity_file)?;
+    let mut args = interactive_ssh_args(details, trust, identity_file);
+    if let Some(control_path) = control_path {
+        let host = args.pop().unwrap_or_else(|| details.host.clone());
+        args.extend([
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            format!("ControlPath={}", control_path.display()),
+            "-S".into(),
+            control_path.to_string_lossy().into_owned(),
+            host,
+        ]);
+    }
+    run_interactive_ssh_args(&args).map_err(|_| {
+        failed(
+            "SSH_NOT_AVAILABLE",
+            "The OpenSSH client could not be started.",
+            14,
+        )
+    })
+}
+
+fn run_interactive_ssh_args(args: &[String]) -> io::Result<std::process::ExitStatus> {
     use std::process::Stdio;
-    let args = interactive_ssh_args(details, trust, identity_file);
-    let status = Command::new("ssh")
+    Command::new("ssh")
         .args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .map_err(|_| {
-            failed(
-                "SSH_NOT_AVAILABLE",
-                "The OpenSSH client could not be started.",
-                14,
-            )
-        })?;
-    Ok(status)
 }
 
 pub fn retrieve_info(

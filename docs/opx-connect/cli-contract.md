@@ -1,6 +1,6 @@
 # CLI contract v1
 
-Commands: `--help`, `--version`, `init`, `status`, `list`, `doctor`, `setup`, `add`, `info`, `test`, `refresh`, `edit`, `remove`, `ssh`, `config path`, and `config show`. No arguments opens a blocking line-oriented menu on a terminal. It reads the actual registry: empty means Setup/Exit onboarding; registered profiles mean the dashboard. Corrupt or unreadable state is a configuration error, never an empty-registry signal. Non-TTY no-argument invocation prints usage. EOF exits cleanly; Ctrl+C uses the OS interrupt action; no terminal mode is changed.
+Commands: `--help`, `--version`, `init`, `status`, `list`, `doctor`, `setup`, `add`, `info`, `test`, `refresh`, `edit`, `remove`, `ssh`, `daemon run|start|stop|restart|status|enable|disable`, `connect`, `disconnect`, `reconnect`, `pause`, `resume`, `capabilities --json`, `config path`, and `config show`. The manager control commands currently require the Unix manager prototype; OS startup enable/disable returns `STARTUP_INTEGRATION_UNAVAILABLE`. No arguments opens a blocking line-oriented menu on a terminal. It reads the actual registry: empty means Setup/Exit onboarding; registered profiles mean the dashboard. Corrupt or unreadable state is a configuration error, never an empty-registry signal. Non-TTY no-argument invocation prints usage. EOF exits cleanly; Ctrl+C uses the OS interrupt action; no terminal mode is changed.
 
 ## Registration and management
 
@@ -38,13 +38,31 @@ opx-connect test --host HOST [--username USER] [--port PORT] [--json] [--no-anim
 
 | Command | Data |
 |---|---|
-| `status` | Version, initialization readiness, registered count and background-manager `not_implemented` state. |
+| `status` | Version, initialization readiness, registered count and a fresh manager IPC snapshot when available; otherwise reports `state: stopped`. |
 | `list` | Registered profile array; an empty array is valid. |
 | `info ID` | The selected locally stored profile, including last-known facts. No connection is attempted. |
 | `test ID` / `refresh ID` | Verification result and actual server information; profile status/timestamps are persisted safely. |
 | `test --host` | Direct verification result and nullable server-information values in bytes; no profile persistence. |
 | `config show` | Application configuration, not a raw file dump. |
 | `doctor` | Local prerequisite report only; no server connection. |
+
+## Phase 1.5 manager prototype commands
+
+```sh
+opx-connect daemon run                 # foreground, no stdin; for direct supervision
+opx-connect daemon start|stop|restart [--json]
+opx-connect daemon status [--json]
+opx-connect daemon enable|disable       # currently reports startup integration unavailable
+opx-connect connect SERVER_ID
+opx-connect disconnect SERVER_ID
+opx-connect reconnect SERVER_ID
+opx-connect pause|resume
+opx-connect capabilities --json
+```
+
+`connect` and `reconnect` wait up to the SSH readiness bound and return the observed runtime state, not merely IPC acceptance. `daemon start` launches the Unix prototype in the background; this is not OS-managed login startup. The version-1 internal IPC request is one JSON object terminated by newline and bounded to 64 KiB. It supports status, connect/disconnect/reconnect, pause/resume, registry reload, capabilities and shutdown. Unix socket access is limited by a private user-owned 0700 directory and 0600 socket. Windows IPC is unavailable. Existing SSH operations still use their direct secure path; the manager control master is not yet integrated into the existing interactive/test/refresh paths.
+
+Machine-readable `daemon status --json` is one standard v1 envelope containing live manager/runtime state; `capabilities --json` reports compiled backend availability, not native test certification. Authentication/security errors stop retrying and must be resolved by the user. The manager never performs unknown-host approval. Startup integration enable/disable is explicitly unavailable rather than falsely reported as enabled.
 
 ## Exit codes
 

@@ -90,7 +90,7 @@ fn contract_for_empty_and_uninitialized() {
     );
     let data = &h.json(&["status", "--json"], 0)["data"];
     assert_eq!(data["registered_servers"], 0);
-    assert_eq!(data["background_manager"]["state"], "not_implemented");
+    assert_eq!(data["background_manager"]["state"], "stopped");
     assert_eq!(data["initialized"], true);
     let out = h.run(&["config", "path"], 0);
     assert_eq!(
@@ -98,6 +98,63 @@ fn contract_for_empty_and_uninitialized() {
         h.path("")
     );
 }
+#[cfg(unix)]
+struct ManagerCleanup<'a>(&'a Home);
+
+#[cfg(unix)]
+impl Drop for ManagerCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.cmd().args(["daemon", "stop", "--json"]).output();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn manager_start_status_and_stop_are_idempotent() {
+    let h = Home::new();
+    h.init();
+    let _cleanup = ManagerCleanup(&h);
+    let starts: Vec<_> = (0..6)
+        .map(|_| {
+            h.cmd()
+                .args(["daemon", "start", "--json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for start in starts {
+        let output = start.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["schema_version"], 1);
+        assert_eq!(response["ok"], true);
+        assert!(
+            response["data"]["manager"]["state"] == "running"
+                || response["data"]["state"] == "running"
+        );
+    }
+    assert_eq!(
+        h.json(&["daemon", "start", "--json"], 0)["data"]["already_running"],
+        true
+    );
+    let status = h.json(&["daemon", "status", "--json"], 0);
+    assert_eq!(status["data"]["manager"]["available"], true);
+    assert_eq!(status["data"]["servers"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        h.json(&["daemon", "stop", "--json"], 0)["data"]["state"],
+        "stopping"
+    );
+    for _ in 0..50 {
+        if h.json(&["daemon", "status", "--json"], 27)["error"]["code"] == "MANAGER_NOT_RUNNING" {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("manager did not stop within the bounded wait");
+}
+
 #[test]
 fn concurrent_initializers_publish_whole_documents() {
     let h = Home::new();

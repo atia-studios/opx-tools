@@ -3,7 +3,7 @@ use crate::{
     connectivity::ServerDetails,
     doctor,
     error::{Error, Result},
-    keys, paths, setup, style,
+    keys, manager, paths, setup, style,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -93,12 +93,55 @@ pub enum Action {
         #[command(subcommand)]
         action: AuthAction,
     },
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    Connect {
+        server_id: String,
+    },
+    Disconnect {
+        server_id: String,
+    },
+    Reconnect {
+        server_id: String,
+    },
+    Pause,
+    Resume,
+    Capabilities {
+        #[arg(long)]
+        json: bool,
+    },
 
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
 }
+#[derive(Subcommand)]
+pub enum DaemonAction {
+    /// Run the manager in the foreground under an OS supervisor.
+    Run,
+    Start {
+        #[arg(long)]
+        json: bool,
+    },
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    Restart {
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Enable,
+    Disable,
+}
+
 #[derive(Subcommand)]
 pub enum AuthAction {
     Status {
@@ -176,6 +219,13 @@ impl Action {
             Self::Ssh { .. } => ("ssh", false),
             Self::Keys { .. } => ("keys", false),
             Self::Auth { .. } => ("auth", false),
+            Self::Daemon { .. } => ("daemon", false),
+            Self::Connect { .. } => ("connect", false),
+            Self::Disconnect { .. } => ("disconnect", false),
+            Self::Reconnect { .. } => ("reconnect", false),
+            Self::Pause => ("pause", false),
+            Self::Resume => ("resume", false),
+            Self::Capabilities { json } => ("capabilities", *json),
             Self::Config {
                 action: ConfigAction::Path,
             } => ("config path", false),
@@ -545,6 +595,12 @@ pub fn run(name: &str, root: &Path, human: bool, progressive: bool) -> Result<Va
                     .collect::<Result<Vec<_>>>()?
                     .into_iter()
                     .all(|v| v);
+            let manager_status = manager::manager_status(root).ok();
+            let configured_auto_start = state
+                .as_ref()
+                .map(|s| s.0.background_manager.auto_start)
+                .unwrap_or(false);
+            let background_manager = manager_status.unwrap_or_else(|| json!({"available":false,"state":"stopped","auto_start_configured":configured_auto_start}));
             if human {
                 println!(
                     "{} {}\n{} {}\n{} {}\n{} {}",
@@ -559,11 +615,15 @@ pub fn run(name: &str, root: &Path, human: bool, progressive: bool) -> Result<Va
                     style::primary("Registered servers:"),
                     style::brand(&count.map_or("unknown".into(), |n| n.to_string())),
                     style::secondary("Background manager:"),
-                    style::secondary("Not implemented")
+                    if background_manager["manager"]["state"] == "running" {
+                        style::success("Running")
+                    } else {
+                        style::secondary("Stopped")
+                    }
                 );
             }
             Ok(
-                json!({"version":env!("CARGO_PKG_VERSION"),"initialized":ready,"registered_servers":count,"background_manager":{"available":false,"state":"not_implemented","auto_start_configured":state.map(|s|s.0.background_manager.auto_start)}}),
+                json!({"version":env!("CARGO_PKG_VERSION"),"initialized":ready,"registered_servers":count,"background_manager":background_manager}),
             )
         }
         "list" => {

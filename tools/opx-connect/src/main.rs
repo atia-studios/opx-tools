@@ -7,6 +7,7 @@ mod error;
 mod input;
 mod interactive;
 mod keys;
+mod manager;
 mod output;
 mod paths;
 mod server_info;
@@ -44,6 +45,69 @@ fn main() -> ExitCode {
     let stdin_terminal = std::io::stdin().is_terminal();
     if let Some(action) = cli.action {
         match action {
+            cli::Action::Daemon {
+                action: cli::DaemonAction::Run,
+            } => output::finish(
+                "daemon run",
+                false,
+                paths::root()
+                    .and_then(|root| manager::manager_run(&root).map(|_| serde_json::Value::Null)),
+            )
+            .into(),
+            cli::Action::Daemon { action } => {
+                let (operation, json) = match action {
+                    cli::DaemonAction::Start { json } => ("start", json),
+                    cli::DaemonAction::Stop { json } => ("stop", json),
+                    cli::DaemonAction::Restart { json } => ("restart", json),
+                    cli::DaemonAction::Status { json } => ("status", json),
+                    cli::DaemonAction::Enable => ("enable", false),
+                    cli::DaemonAction::Disable => ("disable", false),
+                    cli::DaemonAction::Run => unreachable!(),
+                };
+                output::finish(
+                    operation,
+                    json,
+                    paths::root().and_then(|root| manager::run_cli(&root, operation, None, json)),
+                )
+                .into()
+            }
+            cli::Action::Connect { server_id } => output::finish(
+                "connect",
+                false,
+                paths::root()
+                    .and_then(|root| manager::run_cli(&root, "connect", Some(&server_id), false)),
+            )
+            .into(),
+            cli::Action::Disconnect { server_id } => output::finish(
+                "disconnect",
+                false,
+                paths::root().and_then(|root| {
+                    manager::run_cli(&root, "disconnect", Some(&server_id), false)
+                }),
+            )
+            .into(),
+            cli::Action::Reconnect { server_id } => output::finish(
+                "reconnect",
+                false,
+                paths::root()
+                    .and_then(|root| manager::run_cli(&root, "reconnect", Some(&server_id), false)),
+            )
+            .into(),
+            cli::Action::Pause => output::finish(
+                "pause",
+                false,
+                paths::root().and_then(|root| manager::run_cli(&root, "pause", None, false)),
+            )
+            .into(),
+            cli::Action::Resume => output::finish(
+                "resume",
+                false,
+                paths::root().and_then(|root| manager::run_cli(&root, "resume", None, false)),
+            )
+            .into(),
+            cli::Action::Capabilities { json } => {
+                output::finish("capabilities", json, Ok(manager::capabilities())).into()
+            }
             cli::Action::Setup { no_animation } | cli::Action::Add { no_animation } => {
                 let name = if matches!(action, cli::Action::Add { .. }) {
                     "add"
