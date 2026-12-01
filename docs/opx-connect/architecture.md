@@ -1,0 +1,15 @@
+# OPX Connect architecture
+
+OPX Connect is the common infrastructure connection layer for OPX IDE, AI, Storage and future products. It connects a user's macOS, Linux or native Windows computer to their own Linux VPS, dedicated or home server. This repository distributes the standalone Rust application and local installers. No existing OPX project or backend is required.
+
+**Phase 1.1 foundation:** synchronous CLI, JSON responses, platform-aware per-user configuration and installers. Phase 1.1.1 added the centralized ANSI palette, progressive local diagnostics and review pauses.
+
+**Phase 1.2 connectivity:** registry-derived onboarding and bounded native OpenSSH verification. Host-key candidates are checked against standard `known_hosts`; new keys require explicit fingerprint approval, changed/revoked identities block use, and each SSH operation pins the exact approved key in a private temporary trust store. Authentication uses existing default SSH identities/agent and is public-key-only. Verification runs fixed, read-only Linux commands; nothing is installed or configured remotely. User SSH configuration is bypassed to prevent hooks, proxies, forwarding and multiplexing.
+
+**Phase 1.3 registration and management:** successful guided setup writes a permanent profile to `~/.opx/config/servers.json` (platform-aware OPX root on Windows). Profiles have stable UUIDs, custom names, endpoint details, verification status/timestamps, last-known server facts and informational host-key fingerprints. The v1 registry remains JSON and is updated under a cross-process lock using an atomic replacement. Optimistic profile comparison prevents a delayed test/edit/removal from overwriting concurrent changes. Existing v1 profiles without the new optional metadata remain readable. No secrets or private key material are stored.
+
+The dashboard renders only locally cached data and never probes servers during startup. Its status means the result of the last verification, not a persistent connection. Server actions test/refresh through the same strict SSH identity path; interactive SSH launches native OpenSSH with inherited terminal I/O and the pinned trust store. Menu input is synchronous and there is no background stdin reader while OpenSSH owns the terminal. Interactive sessions allocate a PTY and explicitly use OpenSSH's default `~` escape character (`~.` disconnect). Removing a profile affects only the local JSON registry and never edits SSH keys or remote state.
+
+**Next planned phases, not implemented:** Phase 1.4 SSH identity discovery/selection, key generation and public-key authorization; Phase 1.5 persistent background connection manager. File transfer, storage, synchronization, update services, automatic reconnection and integration with other OPX applications remain out of scope.
+
+No OPX backend, telemetry, database, web server, async runtime or full-screen TUI is used. The small cross-platform file-locking dependency is `fs2`. Cross-platform source support is not proof of runtime compatibility; see [verification](verification.md). This project does not modify the OPX Storage project.

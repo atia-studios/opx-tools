@@ -1,0 +1,6 @@
+[workspace]
+members = ["tools/opx-connect"]
+resolver = "3"
+
+[profile.release]
+strip = true

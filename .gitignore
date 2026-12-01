@@ -1,0 +1,12 @@
+/target/
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.env.*
+**/.ssh/
+**/.opx/
+*.pem
+*.ppk
+*.p12
+*.key

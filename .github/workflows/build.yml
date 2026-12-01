@@ -1,0 +1,49 @@
+name: Prepare distribution artifacts (no publication)
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-15, target: aarch64-apple-darwin, label: macos-arm64}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin, label: macos-x64}
+          - {runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu, label: linux-x64}
+          - {runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, label: linux-arm64}
+          - {runner: windows-2022, target: x86_64-pc-windows-msvc, label: windows-x64}
+          - {runner: windows-11-arm, target: aarch64-pc-windows-msvc, label: windows-arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: cargo test --locked --workspace --target ${{ matrix.target }}
+      - if: runner.os != 'Windows'
+        run: bash tools/opx-connect/tests/install-unix.sh target/${{ matrix.target }}/release/opx-connect
+      - if: runner.os == 'Windows'
+        run: ./tools/opx-connect/tests/install-windows.ps1 -Binary target/${{ matrix.target }}/release/opx-connect.exe
+      - name: Package binary and hash both archive and installer input
+        shell: python
+        run: |
+          from pathlib import Path
+          from hashlib import sha256
+          import json, platform, subprocess, tarfile, zipfile
+          meta = json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1','--locked']))
+          version = next(p['version'] for p in meta['packages'] if p['name'] == 'opx-connect')
+          win = platform.system() == 'Windows'
+          binary = Path('target/${{ matrix.target }}/release') / ('opx-connect.exe' if win else 'opx-connect')
+          out = Path('dist'); out.mkdir()
+          archive = out / ('opx-connect-' + version + '-${{ matrix.label }}' + ('.zip' if win else '.tar.gz'))
+          if win:
+              with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z: z.write(binary, binary.name)
+          else:
+              with tarfile.open(archive, 'w:gz') as z: z.add(binary, binary.name)
+          (out / 'SHA256SUMS').write_text(''.join(f'{sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in (archive, binary)))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opx-connect-${{ matrix.label }}
+          path: dist/
+          if-no-files-found: error

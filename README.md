@@ -1,0 +1,34 @@
+# OPX tools
+
+Public-tool workspace, prepared locally for owner review. Its first tool, **OPX Connect 0.1.0**, provides installation/configuration, local diagnostics, onboarding and session-only native OpenSSH verification of the user's own Linux server. It does not persist server profiles, manage SSH keys, start a daemon or integrate with OPX Storage. [Architecture and phase boundaries](docs/opx-connect/architecture.md).
+
+## Try it
+
+[Install a verified local binary, uninstall, or follow the exact MacBook acceptance checklist](docs/opx-connect/installation.md). There is no public remote installation URL. End users will not need Cargo. From source, at the workspace root:
+
+```sh
+cargo build --locked --release
+cargo test --locked --workspace
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+Unix installer integration tests: `bash tools/opx-connect/tests/install-unix.sh target/release/opx-connect`. Windows: `./tools/opx-connect/tests/install-windows.ps1 -Binary target/release/opx-connect.exe` (temporary profile; no user PATH write).
+
+Run `opx-connect` for registry-derived onboarding/management, `opx-connect setup` for guided setup, or `opx-connect test --host HOST --username USER --port 22` for direct verification. Existing commands remain: `init`, `status`, `list`, `doctor`, `config path`, `config show`. The direct test also supports `--json` and `--no-animation`; unknown hosts are never auto-trusted. Configuration: `~/.opx/config` or `%USERPROFILE%\.opx\config`. Uninstall with `bash installers/uninstall.sh` or `./installers/uninstall.ps1`; configuration and SSH data remain intact. [JSON/exit contract](docs/opx-connect/cli-contract.md) · [File schemas and permissions](docs/opx-connect/configuration.md).
+
+[Implementation report, measured performance and verification evidence](docs/opx-connect/verification.md)
+
+## Platform evidence, not a blanket compatibility claim
+
+| Intended native targets | Local verification |
+|---|---|
+| macOS ARM64 / Intel x64 | ARM64 built, executed and installed in an isolated home on macOS 26.5.2; Intel not tested |
+| Linux GNU x64 / ARM64 | Neither compiled nor executed here. No Linux distribution personally tested |
+| Windows MSVC x64 / ARM64 | x64 `cargo check` cross-target only (not linked); neither architecture executed or installed |
+
+The native build matrix requests macOS 15 ARM/Intel, Ubuntu 22.04 x64/ARM64 and Windows x64/ARM64 runners; it is not evidence of a successful CI run. Linux release baseline: target matching CPU, GNU/Linux with glibc 2.35 or newer and system runtime libraries (including libgcc); not tied to Ubuntu's package manager. Treat this as the build-image baseline, not a measured oldest supported glibc. Musl-only/Alpine systems need a different binary. Inspect the resulting ELF requirements before distribution. Native OpenSSH client, keyscan and keygen tools are required for connection verification; `ssh-add` and `ssh-copy-id` are optional. No WSL, Docker, root or administrator requirement. Personal evaluation on each actual OS remains distinct from CI.
+
+## Layout and privacy
+
+`tools/opx-connect` contains the Rust CLI and isolated tests; `installers` contains per-user setup and removal scripts; `docs/opx-connect` contains contracts and acceptance instructions; `.github/workflows` verifies and packages without publishing. No accounts, telemetry, backend calls or persistent network listeners. SSH connections occur only when the user explicitly starts setup/test; credentials are local and server details are not saved in Phase 1.2. [Security and release trust](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE).
