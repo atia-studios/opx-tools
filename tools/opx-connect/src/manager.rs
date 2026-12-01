@@ -1486,6 +1486,7 @@ mod tests {
             lock_manager(&root).unwrap_err().1,
             "MANAGER_ALREADY_RUNNING"
         );
+        fs2::FileExt::unlock(&first).unwrap();
         drop(first);
         let second = lock_manager(&root).unwrap();
         drop(second);

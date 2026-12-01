@@ -617,10 +617,10 @@ impl ManagedSsh {
         let mut text = Vec::new();
         let _ = self.diagnostics.seek(SeekFrom::Start(0));
         let _ = self.diagnostics.by_ref().take(4096).read_to_end(&mut text);
-        if text.is_empty() {
-            if let Some(probe_diagnostic) = self.readiness_diagnostic.as_ref() {
-                text.extend_from_slice(probe_diagnostic);
-            }
+        if text.is_empty()
+            && let Some(probe_diagnostic) = self.readiness_diagnostic.as_ref()
+        {
+            text.extend_from_slice(probe_diagnostic);
         }
         let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
         if text.contains("permission denied") || text.contains("too many authentication failures") {
@@ -1226,7 +1226,7 @@ fn reuse_ssh_args(
         "-S".into(),
         control_path.to_string_lossy().into_owned(),
         "-o".into(),
-        "ProxyCommand=none".into(),
+        "ProxyCommand=/usr/bin/false".into(),
         "-o".into(),
         "ProxyJump=none".into(),
         "-o".into(),
@@ -1746,7 +1746,7 @@ mod tests {
         );
         assert!(args.windows(2).any(|pair| pair == ["-F", "none"]));
         assert!(args.iter().any(|arg| arg == "ControlMaster=no"));
-        assert!(args.iter().any(|arg| arg == "ProxyCommand=none"));
+        assert!(args.iter().any(|arg| arg == "ProxyCommand=/usr/bin/false"));
         assert!(args.iter().any(|arg| arg == "ProxyJump=none"));
         assert!(args.iter().any(|arg| arg == "ForwardAgent=no"));
         assert!(args.iter().any(|arg| arg == "ClearAllForwardings=yes"));
@@ -1852,11 +1852,20 @@ mod tests {
             fs::read_to_string(trust.path()).unwrap(),
             "example.test ssh-rsa AQID\n"
         );
-        let args = ssh_args(&details, &trust, "fixed", None, false);
-        assert!(
-            args.iter()
-                .any(|arg| { arg == "HostKeyAlgorithms=rsa-sha2-512,rsa-sha2-256,ssh-rsa" })
-        );
+        let mut args = ssh_args(&details, &trust, "fixed", None, false);
+        args.pop();
+        args.pop();
+        args.push("-G".into());
+        args.push(details.host.clone());
+        let output = Command::new("ssh").args(args).output().unwrap();
+        assert!(output.status.success());
+        let effective = String::from_utf8_lossy(&output.stdout);
+        let algorithms = effective
+            .lines()
+            .find_map(|line| line.strip_prefix("hostkeyalgorithms "))
+            .expect("OpenSSH should report effective host-key algorithms");
+        assert!(algorithms.contains("rsa-sha2-512"));
+        assert!(algorithms.contains("rsa-sha2-256"));
     }
 
     #[test]

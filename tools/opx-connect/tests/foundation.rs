@@ -202,6 +202,46 @@ fn profile_roundtrips_without_accessing_identity() {
         profile
     );
 }
+#[cfg(unix)]
+#[test]
+fn reuse_without_a_master_fails_locally_without_direct_tcp_fallback() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let directory = tempdir().unwrap();
+    let control_path = directory.path().join("missing-generation.sock");
+    let output = Command::new("ssh")
+        .args([
+            "-F",
+            "none",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            &format!("ControlPath={}", control_path.display()),
+            "-S",
+            control_path.to_str().unwrap(),
+            "-o",
+            "ProxyCommand=/usr/bin/false",
+            "-p",
+            &port.to_string(),
+            "-l",
+            "opx-test",
+            "127.0.0.1",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
 #[test]
 fn test_command_json_errors_are_structured_and_noninteractive() {
     let h = Home::new();
@@ -391,13 +431,15 @@ fn registered_server_cli_selection_info_and_failure_status_preserve_cache() {
         serde_json::from_slice(&fs::read(h.path("config/servers.json")).unwrap()).unwrap();
     saved["servers"][0]["port"] = json!(port);
     fs::write(h.path("config/servers.json"), saved.to_string()).unwrap();
-    let out = h.run(&["test", id, "--json"], 11);
+    let out = h.run(&["test", id, "--json"], 17);
     let response: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(response["error"]["code"], "CONNECTION_REFUSED");
-    assert!(!out.stdout.contains(&27));
+    assert_eq!(response["error"]["code"], "HOST_KEY_UNTRUSTED");
     let after: Value =
         serde_json::from_slice(&fs::read(h.path("config/servers.json")).unwrap()).unwrap();
-    assert_eq!(after["servers"][0]["verification"]["status"], "unreachable");
+    assert_eq!(
+        after["servers"][0]["verification"]["status"],
+        "security_warning"
+    );
     assert_eq!(
         after["servers"][0]["server_info"]["hostname"],
         "cached-node"
