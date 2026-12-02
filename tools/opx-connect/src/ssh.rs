@@ -7,7 +7,9 @@ use std::{
     io::{self, IsTerminal, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc::{self, Receiver, TryRecvError},
     thread,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -15,7 +17,7 @@ use tempfile::TempDir;
 const OUTPUT_LIMIT: usize = 65_536;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const REMOTE_INFO_COMMAND: &str = "printf 'OPX1\\n'; printf 'hostname\\t'; hostname 2>/dev/null || true; printf 'os_name\\t'; awk -F= '$1==\"NAME\" {gsub(/^\\\"|\\\"$/, \"\", $2); print $2; exit}' /etc/os-release 2>/dev/null; printf 'os_version\\t'; awk -F= '$1==\"VERSION_ID\" {gsub(/^\\\"|\\\"$/, \"\", $2); print $2; exit}' /etc/os-release 2>/dev/null; printf 'architecture\\t'; uname -m 2>/dev/null; printf 'cpu_cores\\t'; getconf _NPROCESSORS_ONLN 2>/dev/null; printf 'memory_kib\\t'; awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null; printf 'root_total_kib\\t'; df -Pk / 2>/dev/null | awk 'NR==2 {print $2}'; printf 'root_available_kib\\t'; df -Pk / 2>/dev/null | awk 'NR==2 {print $4}'; printf 'username\\t'; id -un 2>/dev/null";
-const MANAGED_READY_PROBE_COMMAND: &str = "printf 'OPX_CONNECT_READY\\n'";
+const MANAGED_READY_COMMAND: &str = "printf 'OPX_CONNECT_READY\\n'; exec cat >/dev/null";
 
 #[derive(Debug)]
 pub struct HostKey {
@@ -517,6 +519,11 @@ pub fn manager_trust_store(
     trust_store(details, &trusted)
 }
 
+struct ReadinessMonitor {
+    receiver: Receiver<io::Result<Vec<u8>>>,
+    reader: Option<JoinHandle<()>>,
+}
+
 pub struct ManagedSsh {
     child: std::process::Child,
     reaper: std::process::Child,
@@ -526,10 +533,8 @@ pub struct ManagedSsh {
     control_path: PathBuf,
     diagnostics: File,
     trusted_hosts_path: PathBuf,
-    identity_file: Option<PathBuf>,
-    readiness_diagnostic: Option<Vec<u8>>,
+    readiness: ReadinessMonitor,
     readiness_observed: bool,
-    next_readiness_probe: Instant,
 }
 
 impl ManagedSsh {
@@ -563,6 +568,18 @@ impl ManagedSsh {
     }
 
     pub fn connection_ready(&mut self, details: &ServerDetails) -> bool {
+        if !self.readiness_observed {
+            match self.readiness.receiver.try_recv() {
+                Ok(Ok(output)) if output == b"OPX_CONNECT_READY\n" => {
+                    self.readiness_observed = true;
+                    if let Some(reader) = self.readiness.reader.take() {
+                        let _ = reader.join();
+                    }
+                }
+                Ok(_) | Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => return false,
+            }
+        }
         if !self.child.try_wait().is_ok_and(|status| status.is_none()) {
             return false;
         }
@@ -579,49 +596,14 @@ impl ManagedSsh {
             details.username.clone(),
             details.host.clone(),
         ];
-        if !run_bounded("ssh", &control_check, Duration::from_secs(2))
+        run_bounded("ssh", &control_check, Duration::from_secs(2))
             .is_ok_and(|output| output.status.success())
-        {
-            return false;
-        }
-        if !self.readiness_observed {
-            if Instant::now() < self.next_readiness_probe {
-                return false;
-            }
-            self.next_readiness_probe = Instant::now() + Duration::from_millis(500);
-            let args = reuse_ssh_args(
-                details,
-                &self.control_path,
-                &self.trusted_hosts_path,
-                self.identity_file.as_deref(),
-                Some(MANAGED_READY_PROBE_COMMAND),
-            );
-            let probe = run_bounded("ssh", &args, Duration::from_secs(2));
-            match probe {
-                Ok(output)
-                    if output.status.success() && output.stdout == b"OPX_CONNECT_READY\n" =>
-                {
-                    self.readiness_observed = true;
-                }
-                Ok(output) => {
-                    self.readiness_diagnostic = Some(output.stderr);
-                    return false;
-                }
-                Err(_) => return false,
-            }
-        }
-        self.child.try_wait().is_ok_and(|status| status.is_none())
     }
 
     pub fn startup_error(&mut self) -> ConnectionError {
         let mut text = Vec::new();
         let _ = self.diagnostics.seek(SeekFrom::Start(0));
         let _ = self.diagnostics.by_ref().take(4096).read_to_end(&mut text);
-        if text.is_empty()
-            && let Some(probe_diagnostic) = self.readiness_diagnostic.as_ref()
-        {
-            text.extend_from_slice(probe_diagnostic);
-        }
         let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
         if text.contains("permission denied") || text.contains("too many authentication failures") {
             failed(
@@ -660,6 +642,9 @@ impl ManagedSsh {
         self.reaper_stdin.take();
         let _ = self.reaper.kill();
         let _ = self.reaper.wait();
+        if let Some(reader) = self.readiness.reader.take() {
+            let _ = reader.join();
+        }
         let _ = fs::remove_file(&self.control_path);
     }
 }
@@ -668,6 +653,45 @@ impl Drop for ManagedSsh {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+fn spawn_readiness_reader(mut stdout: std::process::ChildStdout) -> io::Result<ReadinessMonitor> {
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::Builder::new()
+        .name("opx-ssh-readiness".into())
+        .spawn(move || {
+            let mut output = Vec::with_capacity(32);
+            let result = loop {
+                let mut byte = [0];
+                match stdout.read(&mut byte) {
+                    Ok(0) => {
+                        break Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "SSH readiness command ended before its marker.",
+                        ));
+                    }
+                    Ok(_) => {
+                        output.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break Ok(output);
+                        }
+                        if output.len() > 64 {
+                            break Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SSH readiness output exceeded its limit.",
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => break Err(error),
+                }
+            };
+            let _ = sender.send(result);
+        })?;
+    Ok(ReadinessMonitor {
+        receiver,
+        reader: Some(reader),
+    })
 }
 
 pub fn launch_managed_ssh(
@@ -679,8 +703,14 @@ pub fn launch_managed_ssh(
 ) -> Result<ManagedSsh, ConnectionError> {
     validate_identity_file(identity_file)?;
     let trust = manager_trust_store(details, expected_host_fingerprint)?;
-    let mut args = ssh_args(details, &trust, "", identity_file, false);
-    args.pop();
+    let mut args = ssh_args(details, &trust, MANAGED_READY_COMMAND, identity_file, false);
+    let remote_command = args.pop().ok_or_else(|| {
+        failed(
+            "UNKNOWN_CONNECTION_ERROR",
+            "Could not prepare the SSH manager command.",
+            13,
+        )
+    })?;
     let host = args.pop().ok_or_else(|| {
         failed(
             "UNKNOWN_CONNECTION_ERROR",
@@ -696,8 +726,6 @@ pub fn launch_managed_ssh(
         }
     }
     args.extend([
-        "-M".into(),
-        "-N".into(),
         "-T".into(),
         "-o".into(),
         format!("ControlPath={}", control_path.display()),
@@ -708,6 +736,7 @@ pub fn launch_managed_ssh(
         "-o".into(),
         "ServerAliveCountMax=3".into(),
         host,
+        remote_command,
     ]);
     let diagnostics = tempfile::tempfile().map_err(|_| {
         failed(
@@ -726,8 +755,8 @@ pub fn launch_managed_ssh(
     let mut command = Command::new("ssh");
     command
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::from(child_stderr));
     #[cfg(unix)]
     {
@@ -774,8 +803,34 @@ pub fn launch_managed_ssh(
             27,
         ));
     }
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(reaper_stdin);
+        let _ = reaper.kill();
+        let _ = reaper.wait();
+        return Err(failed(
+            "SSH_SUPERVISION_UNAVAILABLE",
+            "The managed SSH process did not provide readiness output.",
+            27,
+        ));
+    };
+    let readiness = match spawn_readiness_reader(stdout) {
+        Ok(readiness) => readiness,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(reaper_stdin);
+            let _ = reaper.kill();
+            let _ = reaper.wait();
+            return Err(failed(
+                "SSH_SUPERVISION_UNAVAILABLE",
+                "Could not monitor authenticated readiness from the managed SSH transport.",
+                27,
+            ));
+        }
+    };
     let trusted_hosts_path = trust.path().to_path_buf();
-    let identity_file = identity_file.map(Path::to_path_buf);
     Ok(ManagedSsh {
         child,
         reaper,
@@ -785,10 +840,8 @@ pub fn launch_managed_ssh(
         control_path: control_path.to_path_buf(),
         diagnostics,
         trusted_hosts_path,
-        identity_file,
-        readiness_diagnostic: None,
+        readiness,
         readiness_observed: false,
-        next_readiness_probe: Instant::now(),
     })
 }
 
@@ -1279,6 +1332,20 @@ fn reuse_ssh_args(
 }
 
 #[cfg(unix)]
+fn reuse_transport_failure(stderr: &[u8]) -> bool {
+    let diagnostic = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        "control socket connect",
+        "stdio forwarding failed",
+        "proxycommand",
+        "kex_exchange_identification",
+        "connection closed by unknown port 65535",
+    ]
+    .iter()
+    .any(|needle| diagnostic.contains(needle))
+}
+
+#[cfg(unix)]
 fn run_reused_command(
     details: &ServerDetails,
     control_path: &Path,
@@ -1295,18 +1362,12 @@ fn run_reused_command(
         Some(command),
     );
     let output = run_bounded("ssh", &args, timeout)?;
-    if !output.status.success() {
-        let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if diagnostic.contains("control socket connect")
-            || diagnostic.contains("stdio forwarding failed")
-            || diagnostic.contains("proxycommand")
-        {
-            return Err(failed(
-                "CONNECTION_REUSE_UNAVAILABLE",
-                "The managed SSH transport disappeared before the operation could attach. No direct SSH fallback was attempted.",
-                27,
-            ));
-        }
+    if !output.status.success() && reuse_transport_failure(&output.stderr) {
+        return Err(failed(
+            "CONNECTION_REUSE_UNAVAILABLE",
+            "The managed SSH transport disappeared before the operation could attach. No direct SSH fallback was attempted.",
+            27,
+        ));
     }
     Ok(output)
 }
@@ -1767,6 +1828,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn missing_reuse_master_is_classified_without_misreporting_authentication() {
+        assert!(reuse_transport_failure(
+            b"kex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535"
+        ));
+        assert!(reuse_transport_failure(
+            b"Connection closed by UNKNOWN port 65535"
+        ));
+        assert!(reuse_transport_failure(
+            b"Control socket connect(/tmp/profile-generation.sock): Connection refused"
+        ));
+        assert!(!reuse_transport_failure(b"Permission denied (publickey)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn timed_out_openssh_child_is_killed_and_reaped() {
         let start = Instant::now();
         let error =
@@ -1832,6 +1908,10 @@ mod tests {
         assert!(REMOTE_INFO_COMMAND.contains("df -Pk /"));
         assert!(REMOTE_INFO_COMMAND.contains("/proc/meminfo"));
         assert!(!REMOTE_INFO_COMMAND.contains("sudo"));
+        assert_eq!(
+            MANAGED_READY_COMMAND,
+            "printf 'OPX_CONNECT_READY\\n'; exec cat >/dev/null"
+        );
     }
 
     #[test]
