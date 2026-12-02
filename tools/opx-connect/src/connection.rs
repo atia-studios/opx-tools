@@ -165,49 +165,6 @@ fn open_ssh_session_with_expected_host_key(
     }
 }
 
-#[cfg(unix)]
-pub fn open_ssh_session_reusing(
-    details: &ServerDetails,
-    control_path: &std::path::Path,
-    trusted_hosts_path: &std::path::Path,
-    identity_file: Option<&std::path::Path>,
-) -> Result<std::process::ExitStatus, ConnectionError> {
-    terminal::run_stage(
-        "Connection details validated",
-        || connectivity::validate(details),
-        false,
-        true,
-    )?;
-    let safe_name = details.name.escape_default().to_string();
-    let safe_username = details.username.escape_default().to_string();
-    println!(
-        "\n{}\n{}\n\n{} {}\n{} {}\n{} {}\n\n{}\n  {}\n  {}\n\n{}\n{}",
-        style::brand("OPX CONNECT — SSH TERMINAL"),
-        style::separator("----------------------------------------"),
-        style::primary("Server:"),
-        style::primary(&safe_name),
-        style::primary("Username:"),
-        style::primary(&safe_username),
-        style::primary("Connection:"),
-        style::success("Existing managed SSH connection"),
-        style::primary("You are about to enter your server's terminal."),
-        style::secondary("Type exit and press Enter, or press Ctrl+D at the shell prompt."),
-        style::secondary(
-            "Enter, then ~. closes this terminal channel; OpenSSH returns a nonzero status, but the manager-owned connection stays connected."
-        ),
-        style::separator("----------------------------------------"),
-        style::progress("Opening SSH terminal..."),
-    );
-    io::stdout().flush().map_err(|_| {
-        ConnectionError::new(
-            "UNKNOWN_CONNECTION_ERROR",
-            "Could not flush the SSH terminal instructions to the terminal.",
-            13,
-        )
-    })?;
-    ssh::interactive_session_reusing(details, control_path, trusted_hosts_path, identity_file)
-}
-
 pub fn authorize_public_key(
     details: &ServerDetails,
     public_key_line: &str,

@@ -60,6 +60,8 @@ fn main() -> ExitCode {
                     cli::DaemonAction::Stop { json } => ("stop", json),
                     cli::DaemonAction::Restart { json } => ("restart", json),
                     cli::DaemonAction::Status { json } => ("status", json),
+                    cli::DaemonAction::Install => ("install", false),
+                    cli::DaemonAction::Uninstall => ("uninstall", false),
                     cli::DaemonAction::Enable => ("enable", false),
                     cli::DaemonAction::Disable => ("disable", false),
                     cli::DaemonAction::Run => unreachable!(),

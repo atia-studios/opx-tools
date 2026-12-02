@@ -1191,32 +1191,16 @@ fn ssh_access_menu(root: &Path, id: uuid::Uuid) -> Result<()> {
 }
 
 fn open_profile_terminal(
-    root: &Path,
+    _root: &Path,
     profile: &config::Profile,
 ) -> crate::error::Result<std::process::ExitStatus> {
     profile.authentication.validate_selected_identity()?;
-    #[cfg(unix)]
-    if let Some(reuse) = manager::reusable_connection_if_available(root, profile)? {
-        println!(
-            "\n{}\n{}\n{}",
-            style::brand("Opening SSH terminal..."),
-            style::success("Connection: Existing managed SSH connection"),
-            style::secondary(
-                "Type exit and press Enter to close the shell. Ctrl+D exits at the shell prompt."
-            )
-        );
-        return connection::open_ssh_session_reusing(
-            &profile.details(),
-            &reuse.control_path,
-            &reuse.trusted_hosts_path,
-            profile.authentication.selected_identity_file(),
-        )
-        .map_err(Into::into);
-    }
     println!(
         "\n{}\n{}",
         style::brand("Opening SSH terminal..."),
-        style::secondary("Connection: Independent direct SSH authentication")
+        style::success(
+            "Connection: Independent direct SSH authentication (interactive reuse disabled)"
+        )
     );
     if profile.verification.host_key_fingerprint.is_some() {
         connection::open_registered_ssh_session_with_identity(

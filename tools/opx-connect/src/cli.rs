@@ -141,6 +141,8 @@ pub enum DaemonAction {
         #[arg(long)]
         json: bool,
     },
+    Install,
+    Uninstall,
     Enable,
     Disable,
 }

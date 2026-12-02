@@ -1524,55 +1524,8 @@ pub fn interactive_session_with_identity(
     trust: &TrustStore,
     identity_file: Option<&Path>,
 ) -> Result<std::process::ExitStatus, ConnectionError> {
-    interactive_session_with_control(details, trust, identity_file, None)
-}
-
-#[cfg(unix)]
-pub fn interactive_session_reusing(
-    details: &ServerDetails,
-    control_path: &Path,
-    trusted_hosts_path: &Path,
-    identity_file: Option<&Path>,
-) -> Result<std::process::ExitStatus, ConnectionError> {
-    let mut args = reuse_ssh_args(
-        details,
-        control_path,
-        trusted_hosts_path,
-        identity_file,
-        None,
-    );
-    let host = args.pop().unwrap_or_else(|| details.host.clone());
-    args.extend(["-tt".into(), "-e".into(), "~".into(), host]);
-    run_interactive_ssh_args(&args).map_err(|_| {
-        failed(
-            "CONNECTION_REUSE_UNAVAILABLE",
-            "The managed SSH transport disappeared before the terminal could attach. No direct SSH fallback was attempted; retry or start a fresh SSH session explicitly.",
-            27,
-        )
-    })
-}
-
-pub fn interactive_session_with_control(
-    details: &ServerDetails,
-    trust: &TrustStore,
-    identity_file: Option<&Path>,
-    control_path: Option<&Path>,
-) -> Result<std::process::ExitStatus, ConnectionError> {
     validate_identity_file(identity_file)?;
-    let mut args = interactive_ssh_args(details, trust, identity_file);
-    if let Some(control_path) = control_path {
-        let host = args.pop().unwrap_or_else(|| details.host.clone());
-        args.extend([
-            "-o".into(),
-            "ControlMaster=no".into(),
-            "-o".into(),
-            format!("ControlPath={}", control_path.display()),
-            "-S".into(),
-            control_path.to_string_lossy().into_owned(),
-            host,
-        ]);
-    }
-    run_interactive_ssh_args(&args).map_err(|_| {
+    run_interactive_ssh_args(&interactive_ssh_args(details, trust, identity_file)).map_err(|_| {
         failed(
             "SSH_NOT_AVAILABLE",
             "The OpenSSH client could not be started.",
@@ -1991,6 +1944,9 @@ mod tests {
         let args = interactive_ssh_args(&details, &trust, None);
         assert!(args.windows(2).any(|pair| pair == ["-tt", "-e"]));
         assert!(args.windows(2).any(|pair| pair == ["-e", "~"]));
+        assert!(args.iter().any(|arg| arg == "ControlMaster=no"));
+        assert!(args.iter().any(|arg| arg == "ControlPath=none"));
+        assert!(!args.iter().any(|arg| arg == "-S"));
         assert_eq!(args.last().map(String::as_str), Some("example.test"));
         assert!(!args.iter().any(|arg| arg.contains("OPX_CONNECT_OK")));
     }

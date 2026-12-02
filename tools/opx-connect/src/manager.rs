@@ -864,7 +864,8 @@ fn event_message(name: &str, state: &str) -> Option<String> {
 fn status_data(entries: &HashMap<Uuid, RuntimeEntry>, paused: bool, auto_start: bool) -> Value {
     let mut servers: Vec<_> = entries.values().map(entry_status).collect();
     servers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    json!({"manager":{"available":true,"state":"running","paused":paused,"auto_start":false,"auto_start_configured":auto_start,"startup_integration_available":false,"uptime_seconds":null},"capabilities":{"persistent_connection":true,"connection_reuse":true},"servers":servers})
+    let startup_available = cfg!(target_os = "macos");
+    json!({"manager":{"available":true,"state":"running","paused":paused,"auto_start":startup_available && auto_start,"auto_start_configured":auto_start,"startup_integration_available":startup_available,"uptime_seconds":null},"capabilities":{"persistent_connection":true,"connection_reuse":true},"servers":servers})
 }
 fn entry_status(entry: &RuntimeEntry) -> Value {
     json!({"id":entry.profile.id,"name":entry.profile.name,"connection":{"state":entry.state,"desired_state":if entry.desired {"connected"} else {"disconnected"},"generation":entry.generation,"attempt_in_progress":entry.connecting,"auto_connect":entry.profile.connection.auto_connect,"auto_reconnect":entry.profile.connection.auto_reconnect,"connected_since":entry.started,"next_retry_seconds":entry.retry_at.map(|at| at.saturating_duration_since(Instant::now()).as_secs()),"consecutive_failures":entry.failures,"last_error":entry.last_error,"connection_reuse":entry.managed.is_some()}})
@@ -1349,7 +1350,7 @@ pub fn capabilities() -> Value {
         "ipc": if cfg!(unix) { "unix_domain_socket" } else { "unavailable" },
         "persistent_connection": cfg!(unix),
         "connection_reuse": cfg!(unix),
-        "automatic_startup": false,
+        "automatic_startup": cfg!(target_os = "macos"),
         "platform_runtime_verified": false
     })
 }
@@ -1451,6 +1452,198 @@ pub fn stop(root: &Path) -> Result<Value> {
     ))
 }
 
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_LABEL: &str = "com.opx.connect.manager";
+
+#[cfg(target_os = "macos")]
+fn launch_agent_path(root: &Path) -> Result<PathBuf> {
+    let home = root.parent().ok_or(Error::ACCESS)?;
+    let library = home.join("Library");
+    paths::directory(&library)?;
+    let agents = library.join("LaunchAgents");
+    paths::directory(&agents)?;
+    Ok(agents.join(format!("{LAUNCH_AGENT_LABEL}.plist")))
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_domain() -> String {
+    format!("gui/{}", rustix::process::geteuid().as_raw())
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_service() -> String {
+    format!("{}/{}", launch_agent_domain(), LAUNCH_AGENT_LABEL)
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_document(executable: &Path) -> String {
+    let executable = xml_escape(&executable.to_string_lossy());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>\n<key>ProgramArguments</key><array><string>{executable}</string><string>daemon</string><string>run</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><false/>\n<key>StandardOutPath</key><string>/dev/null</string>\n<key>StandardErrorPath</key><string>/dev/null</string>\n</dict></plist>\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl(args: &[&str]) -> Result<bool> {
+    let output = Command::new("launchctl").args(args).output().map_err(|_| {
+        Error(
+            27,
+            "STARTUP_INTEGRATION_FAILED",
+            "macOS launchctl could not be started for the current user session.",
+            None,
+        )
+    })?;
+    Ok(output.status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn launch_agent_loaded() -> Result<bool> {
+    launchctl(&["print", &launch_agent_service()])
+}
+
+#[cfg(target_os = "macos")]
+fn unload_launch_agent(path: &Path) -> Result<()> {
+    if launch_agent_loaded()?
+        && !launchctl(&[
+            "bootout",
+            &launch_agent_domain(),
+            path.to_str().ok_or(Error::ACCESS)?,
+        ])?
+    {
+        return Err(Error(
+            27,
+            "STARTUP_INTEGRATION_FAILED",
+            "The current user's OPX Connect LaunchAgent could not be unloaded.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn install_launch_agent(root: &Path) -> Result<()> {
+    config::init(root)?;
+    let path = launch_agent_path(root)?;
+    if paths::inspect(&path, false)? {
+        unload_launch_agent(&path)?;
+    }
+    if manager_status(root).is_ok() {
+        stop(root)?;
+    }
+    let executable = std::env::current_exe()?;
+    let mut temporary = paths::private_temp(path.parent().ok_or(Error::ACCESS)?)?;
+    temporary.write_all(launch_agent_document(&executable).as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(&path)
+        .map_err(|error| Error::from(error.error))?;
+
+    let domain = launch_agent_domain();
+    if !launchctl(&["bootstrap", &domain, path.to_str().ok_or(Error::ACCESS)?])? {
+        return Err(Error(
+            27,
+            "STARTUP_INTEGRATION_FAILED",
+            "macOS could not start the OPX Connect LaunchAgent in this user's login session.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_launch_agent(root: &Path) -> Result<()> {
+    let path = launch_agent_path(root)?;
+    if paths::inspect(&path, false)? {
+        unload_launch_agent(&path)?;
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn install_startup(root: &Path) -> Result<Value> {
+    config::init(root)?;
+    let (application, _) = config::load(root)?;
+    #[cfg(target_os = "macos")]
+    {
+        if application.background_manager.auto_start {
+            install_launch_agent(root)?;
+            return Ok(json!({"installed":true,"auto_start_configured":true}));
+        }
+        remove_launch_agent(root)?;
+        Ok(json!({"installed":false,"auto_start_configured":false}))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(
+            json!({"installed":false,"auto_start_configured":application.background_manager.auto_start,"startup_integration":"unavailable_on_this_platform"}),
+        )
+    }
+}
+
+fn uninstall_startup(root: &Path) -> Result<Value> {
+    #[cfg(target_os = "macos")]
+    {
+        remove_launch_agent(root)?;
+        if manager_status(root).is_ok() {
+            stop(root)?;
+        }
+        Ok(json!({"installed":false,"preference_preserved":true}))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+        Ok(json!({"installed":false,"preference_preserved":true}))
+    }
+}
+
+fn enable_startup(root: &Path) -> Result<Value> {
+    #[cfg(target_os = "macos")]
+    {
+        install_launch_agent(root)?;
+        config::set_manager_auto_start(root, true)?;
+        Ok(json!({"installed":true,"auto_start_configured":true}))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+        Err(Error(
+            27,
+            "STARTUP_INTEGRATION_UNAVAILABLE",
+            "Per-user operating-system startup integration is available only on macOS in this release.",
+            None,
+        ))
+    }
+}
+
+fn disable_startup(root: &Path) -> Result<Value> {
+    #[cfg(target_os = "macos")]
+    {
+        remove_launch_agent(root)?;
+        config::set_manager_auto_start(root, false)?;
+        Ok(json!({"installed":false,"auto_start_configured":false}))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+        Err(Error(
+            27,
+            "STARTUP_INTEGRATION_UNAVAILABLE",
+            "Per-user operating-system startup integration is available only on macOS in this release.",
+            None,
+        ))
+    }
+}
+
 pub fn run_cli(
     root: &Path,
     operation: &str,
@@ -1463,12 +1656,10 @@ pub fn run_cli(
             let _ = stop(root);
             start(root)
         }
-        "enable" | "disable" => Err(Error(
-            27,
-            "STARTUP_INTEGRATION_UNAVAILABLE",
-            "Per-user operating-system startup integration is not implemented yet; the manager can be started manually.",
-            None,
-        )),
+        "install" => install_startup(root),
+        "uninstall" => uninstall_startup(root),
+        "enable" => enable_startup(root),
+        "disable" => disable_startup(root),
         "stop" => stop(root),
         "status" => manager_status(root),
         "connect" | "disconnect" | "reconnect" | "server_status" => {

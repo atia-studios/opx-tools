@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 source "$(dirname "$0")/unix-common.sh" || exit 7
 [[ $# == 0 ]] || die 'Usage: uninstall.sh'
+if [[ -x $exe ]]; then "$exe" daemon uninstall || die 'Could not stop and remove the current-user manager startup integration'; fi
 rm -f "$exe" || die 'Cannot remove executable'
 shopt -s nullglob dotglob
 others=("$bin"/*)

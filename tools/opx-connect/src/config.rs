@@ -275,6 +275,14 @@ pub fn load(root: &Path) -> Result<(Config, Registry)> {
 }
 
 pub fn set_manager_paused(root: &Path, paused: bool) -> Result<()> {
+    update_manager_config(root, |manager| manager.paused = paused)
+}
+
+pub fn set_manager_auto_start(root: &Path, auto_start: bool) -> Result<()> {
+    update_manager_config(root, |manager| manager.auto_start = auto_start)
+}
+
+fn update_manager_config(root: &Path, update: impl FnOnce(&mut Manager)) -> Result<()> {
     let dir = paths::config_dir(root)?;
     let lock_path = dir.join("connect.lock");
     let lock = match paths::create_private_file(&lock_path) {
@@ -296,7 +304,7 @@ pub fn set_manager_paused(root: &Path, paused: bool) -> Result<()> {
         )
     })?;
     let mut config: Config = read(&dir, "connect.json")?;
-    config.background_manager.paused = paused;
+    update(&mut config.background_manager);
     let mut temporary = paths::private_temp(&dir)?;
     serde_json::to_writer_pretty(&mut temporary, &config)
         .map_err(|_| Error(3, "CONFIG_WRITE", "Could not write manager settings.", None))?;

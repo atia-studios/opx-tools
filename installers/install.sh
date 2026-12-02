@@ -22,6 +22,7 @@ slot=$(mktemp "$bin/.connect-install.XXXXXXXX") || die 'Cannot stage in bin'
 trap 'rm -f "$slot" "$candidate"; rmdir "$stage"' EXIT
 cp "$candidate" "$slot" && chmod 700 "$slot" && "$slot" --version >/dev/null && mv -f "$slot" "$exe" || die 'Cannot install executable'
 [[ $("$exe" --version) == "opx-connect $version" ]] || die 'Installed executable failed to start'
+"$exe" daemon install || die 'Could not apply the current-user manager startup preference'
 shell=${SHELL:-}
 case ${shell##*/} in
     zsh) if [[ ${ZDOTDIR:-$HOME} == "$HOME" ]]; then add_line "$HOME/.zshrc"; else manual; fi;;
