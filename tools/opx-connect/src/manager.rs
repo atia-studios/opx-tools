@@ -315,6 +315,11 @@ pub fn manager_run(root: &Path) -> Result<()> {
         .collect();
     let (attempt_tx, attempt_rx) = mpsc::channel();
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let sync_stop = Arc::new(AtomicBool::new(false));
+    let sync_worker_stop = Arc::clone(&sync_stop);
+    let sync_root = root.to_path_buf();
+    let sync_worker =
+        thread::spawn(move || crate::sync::manager_worker(sync_root, sync_worker_stop));
     let mut shutdown = false;
     let mut last_reconcile = Instant::now();
     while !shutdown {
@@ -401,6 +406,8 @@ pub fn manager_run(root: &Path) -> Result<()> {
         observed_states.retain(|id, _| entries.contains_key(id));
         thread::sleep(TICK_INTERVAL);
     }
+    sync_stop.store(true, Ordering::Release);
+    let _ = sync_worker.join();
     for entry in entries.values_mut() {
         cancel_attempt(entry);
     }
@@ -1359,6 +1366,16 @@ pub fn capabilities() -> Value {
             "managed_reuse": false,
             "operations": ["list", "stat", "read", "upload", "download", "mkdir", "delete", "rename"],
             "transfer_progress": false
+        },
+        "synchronization": {
+            "available": true,
+            "api_version": 1,
+            "automatic_manager_worker": cfg!(unix),
+            "directions": ["bidirectional", "local_to_remote", "remote_to_local"],
+            "change_detection": "periodic_polling",
+            "default_remote_scan_interval_seconds": 30,
+            "deletion_propagation": false,
+            "managed_sftp_reuse": false
         }
     })
 }

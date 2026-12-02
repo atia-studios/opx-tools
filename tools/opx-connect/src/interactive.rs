@@ -4,7 +4,7 @@ use crate::{
 };
 use std::{
     io::{self, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub fn wait_for_menu() -> io::Result<bool> {
@@ -1434,6 +1434,263 @@ fn run_profile_action(root: &Path, profile: &config::Profile, fresh: bool) -> Re
     }
 }
 
+fn sync_menu(root: &Path, server_id: uuid::Uuid) -> Result<()> {
+    loop {
+        let data = match crate::sync::list(root, Some(&server_id.to_string())) {
+            Ok(value) => value,
+            Err(error) => {
+                println!("{}: {}", style::error(error.1), style::primary(error.2));
+                let _ = wait_for_server()?;
+                return Ok(());
+            }
+        };
+        let profiles = data
+            .get("profiles")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        println!("\n{}", style::brand("OPX CONNECT — SYNCHRONIZATION"));
+        if profiles.is_empty() {
+            println!("\nNo synchronization profiles configured.\n");
+        }
+        for (index, profile) in profiles.iter().enumerate() {
+            println!(
+                "{} {}\n    Local:  {}\n    Remote: {}\n    Mode:   {}\n    Status: {}",
+                style::option(&format!("[{}]", index + 1)),
+                style::primary(&safe(profile["name"].as_str().unwrap_or("Unnamed"))),
+                style::secondary(&safe(
+                    profile["local_path"].as_str().unwrap_or("unavailable")
+                )),
+                style::secondary(&safe(
+                    profile["remote_path"].as_str().unwrap_or("unavailable")
+                )),
+                profile["direction"].as_str().unwrap_or("unknown"),
+                profile["status"].as_str().unwrap_or("unknown")
+            );
+        }
+        let add = profiles.len() + 1;
+        let back = add + 1;
+        println!(
+            "\n{}\n{}",
+            style::option(&format!("[{add}] Add synchronization")),
+            style::option(&format!("[{back}] Back"))
+        );
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        let Some(choice) = input::read_line() else {
+            return Ok(());
+        };
+        let Ok(number) = choice.trim().parse::<usize>() else {
+            continue;
+        };
+        if (1..=profiles.len()).contains(&number) {
+            let Some(id) = profiles[number - 1]["id"].as_str() else {
+                continue;
+            };
+            sync_profile_menu(root, id)?;
+        } else if number == add {
+            add_sync_profile(root, server_id)?;
+        } else if number == back {
+            return Ok(());
+        }
+    }
+}
+
+fn add_sync_profile(root: &Path, server_id: uuid::Uuid) -> Result<()> {
+    println!("\n{}", style::brand("ADD SYNCHRONIZATION"));
+    let ask = |label: &str| -> Result<Option<String>> {
+        print!("{} ", style::primary(label));
+        io::stdout().flush()?;
+        Ok(input::read_line()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()))
+    };
+    let Some(name) = ask("Synchronization name:")? else {
+        return Ok(());
+    };
+    let Some(local) = ask("Local directory path (~/ is supported):")? else {
+        return Ok(());
+    };
+    let Some(remote) = ask("Remote directory path (must already exist):")? else {
+        return Ok(());
+    };
+    println!("\n[1] Bidirectional\n[2] Local to remote\n[3] Remote to local");
+    let Some(direction) = ask("Select direction [1-3]:")? else {
+        return Ok(());
+    };
+    let direction = match direction.as_str() {
+        "1" => crate::sync::Direction::Bidirectional,
+        "2" => crate::sync::Direction::LocalToRemote,
+        "3" => crate::sync::Direction::RemoteToLocal,
+        _ => {
+            println!(
+                "{}",
+                style::warning("Choose a listed synchronization direction.")
+            );
+            let _ = wait_for_server()?;
+            return Ok(());
+        }
+    };
+    match crate::sync::add(
+        root,
+        &server_id.to_string(),
+        name,
+        PathBuf::from(local),
+        remote,
+        direction,
+    ) {
+        Ok(created) => {
+            let Some(sync_id) = created["id"].as_str() else {
+                return Ok(());
+            };
+            let plan = crate::sync::plan_profile(root, sync_id)?;
+            println!(
+                "\n{}\n{}",
+                style::brand("INITIAL SYNCHRONIZATION PLAN"),
+                style::primary(&serde_json::to_string_pretty(&plan).unwrap_or_default())
+            );
+            println!(
+                "\nNo existing files will be deleted. Different pre-existing versions are conflicts and are left untouched."
+            );
+            print!(
+                "{} ",
+                style::primary("Run the reviewed initial plan now? [y/N]:")
+            );
+            io::stdout().flush()?;
+            if !input::read_line().is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y")) {
+                println!(
+                    "{}",
+                    style::secondary("Profile saved disabled; no files were transferred.")
+                );
+                let _ = wait_for_server()?;
+                return Ok(());
+            }
+            print!(
+                "{} ",
+                style::primary(
+                    "Enable automatic synchronization while the manager and server connection are active? [y/N]:"
+                )
+            );
+            io::stdout().flush()?;
+            let enable =
+                input::read_line().is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"));
+            let result = crate::sync::initialize(root, sync_id, true, enable)?;
+            println!(
+                "{}\n{}",
+                style::success("Initial synchronization pass completed."),
+                style::primary(&serde_json::to_string_pretty(&result).unwrap_or_default())
+            );
+            if enable {
+                println!(
+                    "{}",
+                    style::secondary(
+                        "Automatic runs require the background manager and this server's managed connection to be active. Enable the existing automatic-connection preference for startup synchronization."
+                    )
+                );
+            }
+        }
+        Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+    }
+    let _ = wait_for_server()?;
+    Ok(())
+}
+
+fn sync_profile_menu(root: &Path, selector: &str) -> Result<()> {
+    loop {
+        let value = match crate::sync::status(root, selector) {
+            Ok(value) => value,
+            Err(error) => {
+                println!("{}: {}", style::error(error.1), style::primary(error.2));
+                return Ok(());
+            }
+        };
+        let name = value["name"].as_str().unwrap_or("Synchronization");
+        println!(
+            "\n{}",
+            style::brand(&format!("OPX CONNECT — {}", safe(name)))
+        );
+        println!(
+            "Server: {}\nLocal:  {}\nRemote: {}\nDirection: {}\nAutomatic synchronization: {}\nStatus: {}\nTracked files: {}\nUnresolved conflicts: {}\nLast scan: {}\nLast transfer: {}",
+            value["server_id"].as_str().unwrap_or("unknown"),
+            value["local_path"].as_str().unwrap_or("unavailable"),
+            value["remote_path"].as_str().unwrap_or("unavailable"),
+            value["direction"].as_str().unwrap_or("unknown"),
+            if value["enabled"].as_bool().unwrap_or(false) {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            value["status"].as_str().unwrap_or("unknown"),
+            value["tracked_files"].as_u64().unwrap_or(0),
+            value["conflicts"].as_array().map_or(0, Vec::len),
+            value["last_successful_scan_at"].as_str().unwrap_or("never"),
+            value["last_successful_transfer_at"]
+                .as_str()
+                .unwrap_or("never")
+        );
+        if let Some(conflicts) = value["conflicts"].as_array() {
+            for path in conflicts
+                .iter()
+                .take(20)
+                .filter_map(serde_json::Value::as_str)
+            {
+                println!("{} {}", style::warning("CONFLICT:"), safe(path));
+            }
+        }
+        println!(
+            "\n[1] Synchronize now\n[2] {}\n[3] Remove profile\n[4] Back",
+            if value["paused"].as_bool().unwrap_or(false) {
+                "Resume synchronization"
+            } else {
+                "Pause synchronization"
+            }
+        );
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        match input::read_line().as_deref().map(str::trim) {
+            Some("1") => match crate::sync::run_now(root, selector) {
+                Ok(result) => println!(
+                    "{}",
+                    style::success(&serde_json::to_string_pretty(&result).unwrap_or_default())
+                ),
+                Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+            },
+            Some("2") => {
+                let paused = !value["paused"].as_bool().unwrap_or(false);
+                match crate::sync::pause(root, selector, paused) {
+                    Ok(_) => println!(
+                        "{}",
+                        style::success(if paused {
+                            "Synchronization paused."
+                        } else {
+                            "Synchronization resumed."
+                        })
+                    ),
+                    Err(error) => {
+                        println!("{}: {}", style::error(error.1), style::primary(error.2))
+                    }
+                }
+            }
+            Some("3") => {
+                print!(
+                    "{} ",
+                    style::warning(
+                        "Remove this profile? All local and remote files will be preserved. [y/N]:"
+                    )
+                );
+                io::stdout().flush()?;
+                if input::read_line().is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
+                {
+                    crate::sync::remove(root, selector, true)?;
+                    return Ok(());
+                }
+            }
+            Some("4") | None => return Ok(()),
+            _ => println!("{}", style::warning("Choose a listed option.")),
+        }
+    }
+}
+
 fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
     loop {
         let Some(profile) = selected_profile(root, id)? else {
@@ -1493,7 +1750,7 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
             "Persistent connections unavailable on Windows"
         };
         println!(
-            "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             style::option("[1] Open SSH terminal"),
             style::option(&format!("[2] {connection_action}")),
             style::option("[3] Test connection"),
@@ -1505,8 +1762,9 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
             }),
             style::option("[6] Edit server details"),
             style::option("[7] Manage SSH access"),
-            style::option("[8] Remove server"),
-            style::option("[9] Back to dashboard")
+            style::option("[8] Synchronization"),
+            style::option("[9] Remove server"),
+            style::option("[10] Back to dashboard")
         );
         print!("{} ", style::primary("Select an option:"));
         io::stdout().flush()?;
@@ -1602,7 +1860,8 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                 }
             }
             "7" => ssh_access_menu(root, id)?,
-            "8" => {
+            "8" => sync_menu(root, id)?,
+            "9" => {
                 if confirm_remove(&profile.name) {
                     if let Err(error) = config::remove_profile(root, &profile) {
                         eprintln!(
@@ -1619,8 +1878,8 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                     }
                 }
             }
-            "9" => return Ok(()),
-            _ => println!("{}", style::warning("Choose an option from 1 to 9.")),
+            "10" => return Ok(()),
+            _ => println!("{}", style::warning("Choose an option from 1 to 10.")),
         }
     }
 }

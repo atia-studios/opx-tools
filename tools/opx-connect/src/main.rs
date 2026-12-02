@@ -15,6 +15,7 @@ mod server_info;
 mod setup;
 mod ssh;
 mod style;
+mod sync;
 mod terminal;
 
 use clap::Parser;
@@ -190,6 +191,15 @@ fn main() -> ExitCode {
                 }),
             )
             .into(),
+            cli::Action::Sync { action } => {
+                let (command, json) = action.output();
+                output::finish(
+                    command,
+                    json,
+                    paths::root().and_then(|root| sync::run(&root, action)),
+                )
+                .into()
+            }
             cli::Action::Files { action } => {
                 let (command, json) = match &action {
                     files::FileAction::List { json, .. } => ("files list", *json),

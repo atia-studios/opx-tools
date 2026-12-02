@@ -93,6 +93,11 @@ pub enum Action {
         #[command(subcommand)]
         action: crate::files::FileAction,
     },
+    /// Manage persistent synchronization profiles.
+    Sync {
+        #[command(subcommand)]
+        action: crate::sync::SyncAction,
+    },
     Keys {
         #[command(subcommand)]
         action: KeysAction,
@@ -228,6 +233,7 @@ impl Action {
             Self::Remove { .. } => ("remove", false),
             Self::Ssh { .. } => ("ssh", false),
             Self::Files { .. } => ("files", false),
+            Self::Sync { .. } => ("sync", false),
             Self::Keys { .. } => ("keys", false),
             Self::Auth { .. } => ("auth", false),
             Self::Daemon { .. } => ("daemon", false),

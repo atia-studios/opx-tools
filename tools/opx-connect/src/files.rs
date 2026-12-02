@@ -106,16 +106,16 @@ pub enum FileAction {
 }
 
 #[derive(Clone, Debug)]
-struct Attrs {
-    size: Option<u64>,
-    mode: Option<u32>,
-    mtime: Option<u32>,
+pub(crate) struct Attrs {
+    pub(crate) size: Option<u64>,
+    pub(crate) mode: Option<u32>,
+    pub(crate) mtime: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
-struct Entry {
-    name: String,
-    attrs: Attrs,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) attrs: Attrs,
 }
 
 fn err(code: &'static str, message: &'static str, exit: u8) -> Error {
@@ -167,7 +167,7 @@ fn sftp_error(code: u32) -> Error {
     }
 }
 
-struct SftpSession {
+pub(crate) struct SftpSession {
     child: Child,
     stdin: ChildStdin,
     receiver: Receiver<io::Result<Vec<u8>>>,
@@ -176,6 +176,8 @@ struct SftpSession {
     stdout_reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<()>>,
     next_id: u32,
+    posix_rename: bool,
+    fsync_extension: bool,
 }
 
 impl SftpSession {
@@ -274,6 +276,8 @@ impl SftpSession {
             stdout_reader: Some(stdout_reader),
             stderr_reader: Some(stderr_reader),
             next_id: 1,
+            posix_rename: false,
+            fsync_extension: false,
         };
         session.write_packet(&[1, 0, 0, 0, 3])?;
         let (kind, payload) = session.read_packet(SFTP_INIT_TIMEOUT)?;
@@ -281,6 +285,18 @@ impl SftpSession {
             return Err(session.classify_failure("The server did not negotiate the SFTP protocol."));
         }
         let version = u32::from_be_bytes(payload[..4].try_into().unwrap());
+        let mut extension_offset = 4;
+        while extension_offset < payload.len() {
+            let (name, next) = parse_string(&payload, extension_offset)?;
+            let (value, next) = parse_string(&payload, next)?;
+            if name == b"posix-rename@openssh.com" && value == b"1" {
+                session.posix_rename = true;
+            }
+            if name == b"fsync@openssh.com" && value == b"1" {
+                session.fsync_extension = true;
+            }
+            extension_offset = next;
+        }
         if version < 3 {
             return Err(err(
                 "SFTP_UNAVAILABLE",
@@ -521,7 +537,7 @@ impl SftpSession {
         }
     }
 
-    fn realpath(&mut self, path: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn realpath(&mut self, path: &[u8]) -> Result<Vec<u8>> {
         let mut body = Vec::new();
         put_string(&mut body, path)?;
         let (kind, payload) = self.request(16, &body)?;
@@ -549,7 +565,7 @@ impl SftpSession {
         Ok(name.to_vec())
     }
 
-    fn stat(&mut self, path: &[u8], follow: bool) -> Result<Attrs> {
+    pub(crate) fn stat(&mut self, path: &[u8], follow: bool) -> Result<Attrs> {
         let mut body = Vec::new();
         put_string(&mut body, path)?;
         let (kind, payload) = self.request(if follow { 17 } else { 7 }, &body)?;
@@ -566,7 +582,7 @@ impl SftpSession {
         parse_attrs(&payload, 0).map(|(attrs, _)| attrs)
     }
 
-    fn list(&mut self, path: &[u8]) -> Result<(Vec<u8>, Vec<Entry>)> {
+    pub(crate) fn list(&mut self, path: &[u8]) -> Result<(Vec<u8>, Vec<Entry>)> {
         let resolved = self.realpath(path)?;
         let mut request = Vec::new();
         put_string(&mut request, &resolved)?;
@@ -627,7 +643,7 @@ impl SftpSession {
         Ok((resolved, entries))
     }
 
-    fn open(&mut self, path: &[u8], flags: u32) -> Result<Vec<u8>> {
+    pub(crate) fn open(&mut self, path: &[u8], flags: u32) -> Result<Vec<u8>> {
         let mut body = Vec::new();
         put_string(&mut body, path)?;
         body.extend_from_slice(&flags.to_be_bytes());
@@ -636,7 +652,12 @@ impl SftpSession {
         self.expect_handle(3, &body)
     }
 
-    fn read_chunk(&mut self, handle: &[u8], offset: u64, length: u32) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn read_chunk(
+        &mut self,
+        handle: &[u8],
+        offset: u64,
+        length: u32,
+    ) -> Result<Option<Vec<u8>>> {
         let mut body = Vec::new();
         put_string(&mut body, handle)?;
         body.extend_from_slice(&offset.to_be_bytes());
@@ -659,7 +680,7 @@ impl SftpSession {
         ))
     }
 
-    fn write_chunk(&mut self, handle: &[u8], offset: u64, data: &[u8]) -> Result<()> {
+    pub(crate) fn write_chunk(&mut self, handle: &[u8], offset: u64, data: &[u8]) -> Result<()> {
         let mut body = Vec::new();
         put_string(&mut body, handle)?;
         body.extend_from_slice(&offset.to_be_bytes());
@@ -667,20 +688,56 @@ impl SftpSession {
         self.expect_ok(6, &body)
     }
 
-    fn remove(&mut self, path: &[u8], directory: bool) -> Result<()> {
+    pub(crate) fn remove(&mut self, path: &[u8], directory: bool) -> Result<()> {
         let mut body = Vec::new();
         put_string(&mut body, path)?;
         self.expect_ok(if directory { 15 } else { 13 }, &body)
     }
 
-    fn rename(&mut self, source: &[u8], destination: &[u8]) -> Result<()> {
+    pub(crate) fn fsync(&mut self, handle: &[u8]) -> Result<()> {
+        if !self.fsync_extension {
+            return Err(err(
+                "FILE_OPERATION_UNSUPPORTED",
+                "Safe synchronization finalization requires the server's fsync@openssh.com SFTP extension.",
+                36,
+            ));
+        }
+        let mut body = Vec::new();
+        put_string(&mut body, b"fsync@openssh.com")?;
+        put_string(&mut body, handle)?;
+        self.expect_ok(200, &body)
+    }
+
+    pub(crate) fn rename(&mut self, source: &[u8], destination: &[u8]) -> Result<()> {
         let mut body = Vec::new();
         put_string(&mut body, source)?;
         put_string(&mut body, destination)?;
         self.expect_ok(18, &body)
     }
 
-    fn close_handle(&mut self, handle: &[u8]) -> Result<()> {
+    pub(crate) fn rename_replace(&mut self, source: &[u8], destination: &[u8]) -> Result<()> {
+        if !self.posix_rename {
+            return Err(err(
+                "FILE_OPERATION_UNSUPPORTED",
+                "Safe replacement requires the server's posix-rename@openssh.com SFTP extension.",
+                36,
+            ));
+        }
+        let mut body = Vec::new();
+        put_string(&mut body, b"posix-rename@openssh.com")?;
+        put_string(&mut body, source)?;
+        put_string(&mut body, destination)?;
+        self.expect_ok(200, &body)
+    }
+
+    pub(crate) fn mkdir(&mut self, path: &[u8]) -> Result<()> {
+        let mut body = Vec::new();
+        put_string(&mut body, path)?;
+        body.extend_from_slice(&0u32.to_be_bytes());
+        self.expect_ok(14, &body)
+    }
+
+    pub(crate) fn close_handle(&mut self, handle: &[u8]) -> Result<()> {
         let mut body = Vec::new();
         put_string(&mut body, handle)?;
         self.expect_ok(4, &body)
@@ -867,7 +924,10 @@ fn remote_parent(path: &str) -> &str {
     }
 }
 
-fn open_session(root: &Path, selector: &str) -> Result<(crate::config::Profile, SftpSession)> {
+pub(crate) fn open_session(
+    root: &Path,
+    selector: &str,
+) -> Result<(crate::config::Profile, SftpSession)> {
     let profile = cli::find_profile(root, selector)?;
     let session = SftpSession::connect(&profile)?;
     Ok((profile, session))
