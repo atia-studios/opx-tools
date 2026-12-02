@@ -35,6 +35,19 @@ The server enables password and public-key authentication by default, allows onl
 
 For two independent servers, run `./environment.sh start-two`. This starts `sshd` on localhost port 2222 and `sshd-second` on 2223. Verify each identity independently with `./environment.sh fingerprint` and `./environment.sh fingerprint-second`; the ED25519 fingerprints must differ. Configure two profiles in a disposable OPX home with those exact host/port pairs and approve each fingerprint only after checking it through the Docker control plane. Keep the profiles' selected identities distinct if testing authorization isolation. To interrupt one service without changing its host identity, use `docker compose --project-directory . -f compose.yaml stop sshd-second` and restart it with `docker compose --project-directory . -f compose.yaml start sshd-second`. Each container's authorization file is separate.
 
+## Phase 1.5.3 release UI acceptance launcher
+
+From the workspace root, build and run the isolated acceptance launcher:
+
+```sh
+cargo build --locked --release -p opx-connect
+OPX_CONNECT_BIN="$PWD/target/release/opx-connect" bash tools/opx-connect/tests/linux-ssh/acceptance.sh
+```
+
+The launcher starts both local fixtures, prints their actual Docker-control-plane fingerprints, and asks for explicit confirmation before preparing the profiles. Review the fingerprints first; the launcher checks each Docker-provided public host key against its independently reported fingerprint, then pins only those exact keys into a fresh temporary `HOME`. It creates two new disposable Ed25519 client identities, provisions only their public keys into their corresponding fixture accounts, starts the background manager, and opens the release interactive interface. It unsets `SSH_AUTH_SOCK` and does not read or modify the normal user registry or SSH keys. The new profiles begin with automatic connection disabled. The pinned host keys are not accepted automatically or permissively.
+
+Exit the OPX interface normally when finished. The launcher requests manager shutdown and prints the exact retained isolated-home directory. Review and remove only that exact printed directory when it is no longer needed. Stop the fixture containers with `./environment.sh stop`. The fixture's `.state/` and any printed acceptance home contain disposable private client identities; keep them private and do not copy them into a personal profile. The manager-start/stop process in this launcher is explicit and does not install an OS startup service.
+
 ### Disposable host-key rotation
 
 Use only the disposable fixture. First record the target service's fingerprint, then back up its ED25519 host key entirely inside that container, replace it, restart only that service, and confirm the new fingerprint is different:

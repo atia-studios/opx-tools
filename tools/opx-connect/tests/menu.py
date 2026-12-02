@@ -185,6 +185,12 @@ with tempfile.TemporaryDirectory() as home:
             (b"Press Enter to return to the main menu...", b"\n"),
             (select_prompt, b"1\n"),
             (b"Press Enter to return to the main menu...", b"\n"),
+            (select_prompt, b"5\n"),
+            (select_prompt, b"1\n"),
+            (select_prompt, b"2\n"),
+            (b"Press Enter to return to server management...", b"\n"),
+            (select_prompt, b"9\n"),
+            (select_prompt, b"3\n"),
             (select_prompt, b"1\n"),
             (b"Press Enter to return to the main menu...", b"\n"),
             (select_prompt, b"3\n"),
@@ -192,7 +198,7 @@ with tempfile.TemporaryDirectory() as home:
             (select_prompt, b"5\n"),
             (select_prompt, b"7\n"),
         ],
-        [b"Start background manager", b"manager started and confirmed", b"Manager status: Running", b"paused", b"Manager state: running", b"RECENT CONNECTION EVENTS", b"Connection manager started"],
+        [b"Start background manager", b"manager started and confirmed", b"Manager status: Running", b"paused", b"CONNECTION_PAUSED", b"Connections are paused. Resume the manager before connecting a server.", b"Manager state: running", b"RECENT CONNECTION EVENTS", b"Connection manager started"],
     )
     stopped = session(
         home,
@@ -479,7 +485,8 @@ esac
             (b"Enter your SSH port [22]:", f"{port}\n".encode()),
             (b"Trust this server? [y/N]:", b"y\n"),
             (b"Press Enter to continue to your dashboard...", b"\n"),
-            (select_prompt, b"2\n"),
+            (select_prompt, b"1\n"),
+            (b"Press Enter to return to the main menu...", b"\n"),
             (select_prompt, b"1\n"),
             (select_prompt, b"1\n"),
             (b"MOCK SSH READY", b"\x01" + typing),
@@ -523,10 +530,13 @@ esac
     assert output.count(b"SSH TERMINAL") == 3
     assert output.count(b"[PASS] SSH session closed.") == 2
     assert output.count(b"[FAIL] SSH session ended unexpectedly") == 1
+    assert b"Enable automatic connection" in output
+    assert b"The preference is saved. Start the manager to apply it." in output
     assert b"Permanent server registration" not in output
     registry = os.path.join(home, ".opx", "config", "servers.json")
     saved = json.load(open(registry, encoding="utf-8"))["servers"]
     assert len(saved) == 1 and saved[0]["name"] == "Acceptance Lab"
+    assert saved[0]["connection"]["auto_connect"] is True
     assert saved[0]["server_info"]["memory_total_bytes"] == 8_589_934_592
     saved_id = saved[0]["id"]
     restarted = session(home, [(select_prompt, b"7\n")], [b"YOUR SERVERS (1)", b"Acceptance Lab"])

@@ -103,7 +103,30 @@ fn state_label(state: &str) -> String {
     }
 }
 
+fn print_manager_error(error: &crate::error::Error) {
+    if error.1 == "IPC_REQUEST_FAILED"
+        && let Some(details) = error.3.as_ref()
+        && let (Some(code), Some(message)) = (
+            details.get("code").and_then(serde_json::Value::as_str),
+            details.get("message").and_then(serde_json::Value::as_str),
+        )
+    {
+        println!("{}: {}", style::error(code), style::primary(message));
+    } else {
+        println!("{}: {}", style::error(error.1), style::primary(error.2));
+    }
+}
+
 fn offer_auto_connect_for_new_profiles(root: &Path, previous: &config::Registry) -> Result<()> {
+    if !cfg!(unix) {
+        println!(
+            "{}",
+            style::secondary(
+                "Persistent connection preferences are unavailable on Windows; direct SSH remains available."
+            )
+        );
+        return Ok(());
+    }
     let (_, current) = config::load(root)?;
     for profile in current
         .servers
@@ -220,33 +243,40 @@ fn dashboard(root: &Path, registry: &config::Registry) -> Result<Option<uuid::Uu
             retry.map_or(String::new(), |seconds| format!(
                 " — next attempt in {seconds}s"
             )),
-            if profile.connection.auto_connect {
-                "Enabled"
-            } else {
-                "Disabled (manual connection)"
+            match (cfg!(unix), profile.connection.auto_connect) {
+                (true, true) => "Enabled",
+                (true, false) => "Disabled (manual connection)",
+                (false, true) => "Enabled (Unix manager only)",
+                (false, false) => "Disabled (Unix manager only)",
             }
         );
     }
     let add = registry.servers.len() + 1;
     let manager_option = add + 1;
-    let refresh = add + 2;
-    let doctor = add + 3;
-    let settings = add + 4;
-    let exit = add + 5;
+    let refresh = add + 1 + usize::from(cfg!(unix));
+    let doctor = refresh + 1;
+    let settings = refresh + 2;
+    let exit = refresh + 3;
     println!(
-        "{}\n\n{} {}\n{} {}\n{} {}\n{} {}\n{} {}",
-        style::separator("----------------------------------------"),
-        style::option(&format!("[{add}]")),
-        style::primary("Add another server"),
-        style::option(&format!("[{manager_option}]")),
-        style::primary("Connection manager"),
-        style::option(&format!("[{refresh}]")),
-        style::primary("Refresh dashboard"),
-        style::option(&format!("[{doctor}]")),
-        style::primary("System diagnostics"),
-        style::option(&format!("[{settings}]")),
-        style::primary("Settings")
+        "{}\n",
+        style::separator("----------------------------------------")
     );
+    let mut options = vec![(add, "Add another server")];
+    if cfg!(unix) {
+        options.push((manager_option, "Connection manager"));
+    }
+    options.extend([
+        (refresh, "Refresh dashboard"),
+        (doctor, "System diagnostics"),
+        (settings, "Settings"),
+    ]);
+    for (number, label) in options {
+        println!(
+            "{} {}",
+            style::option(&format!("[{number}]")),
+            style::primary(label)
+        );
+    }
     println!(
         "{} {}",
         style::option(&format!("[{exit}]")),
@@ -276,7 +306,7 @@ fn dashboard(root: &Path, registry: &config::Registry) -> Result<Option<uuid::Uu
         } else {
             offer_auto_connect_for_new_profiles(root, registry)?;
         }
-    } else if number == manager_option {
+    } else if cfg!(unix) && number == manager_option {
         connection_manager_menu(root)?;
     } else if number == refresh {
         return Ok(Some(uuid::Uuid::nil()));
@@ -483,7 +513,7 @@ fn manager_action(
                     )
             ))
         ),
-        Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+        Err(error) => print_manager_error(&error),
     }
     if return_to_server {
         let _ = wait_for_server()?;
@@ -1319,10 +1349,10 @@ fn notify_registry_reload(root: &Path) {
     if manager_snapshot(root).status.is_some() {
         if let Err(error) = manager::client_command(root, "reload", None) {
             println!(
-                "{}: {}",
-                style::warning("Preference saved, but manager reload notification failed"),
-                style::primary(error.2)
+                "{}",
+                style::warning("Preference saved, but manager reload notification failed.")
             );
+            print_manager_error(&error);
         }
     } else {
         println!(
@@ -1370,7 +1400,7 @@ fn connect_server(root: &Path, profile: &config::Profile) -> Result<()> {
                 );
             }
         }
-        Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+        Err(error) => print_manager_error(&error),
     }
     let _ = wait_for_server()?;
     Ok(())
@@ -1442,10 +1472,11 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                 .to_string()
             }),
             style::primary("Automatic connection:"),
-            if profile.connection.auto_connect {
-                "Enabled"
-            } else {
-                "Disabled"
+            match (cfg!(unix), profile.connection.auto_connect) {
+                (true, true) => "Enabled",
+                (true, false) => "Disabled",
+                (false, true) => "Enabled (Unix manager only)",
+                (false, false) => "Disabled (Unix manager only)",
             }
         );
         if state == Some("authentication_required") {
@@ -1467,11 +1498,15 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                 )
             );
         }
-        let connection_action = match state {
-            Some("connected") => "Disconnect",
-            Some("connecting" | "reconnecting" | "disconnecting") => "Cancel connection",
-            Some("security_blocked") => "Review server identity",
-            _ => "Connect",
+        let connection_action = if cfg!(unix) {
+            match state {
+                Some("connected") => "Disconnect",
+                Some("connecting" | "reconnecting" | "disconnecting") => "Cancel connection",
+                Some("security_blocked") => "Review server identity",
+                _ => "Connect",
+            }
+        } else {
+            "Persistent connections unavailable on Windows"
         };
         println!(
             "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
@@ -1479,7 +1514,11 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
             style::option(&format!("[2] {connection_action}")),
             style::option("[3] Test connection"),
             style::option("[4] Refresh server information"),
-            style::option("[5] Connection settings"),
+            style::option(if cfg!(unix) {
+                "[5] Connection settings"
+            } else {
+                "[5] Connection settings unavailable"
+            }),
             style::option("[6] Edit server details"),
             style::option("[7] Manage SSH access"),
             style::option("[8] Remove server"),
@@ -1520,6 +1559,15 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                 }
                 let _ = wait_for_server()?;
             }
+            "2" if !cfg!(unix) => {
+                println!(
+                    "{}",
+                    style::secondary(
+                        "Persistent connections are not available on Windows. Open SSH terminal and Test connection continue to use direct SSH."
+                    )
+                );
+                let _ = wait_for_server()?;
+            }
             "2" => {
                 if state == Some("connected") {
                     println!(
@@ -1549,7 +1597,16 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                 run_profile_action(root, &profile, false)?;
                 let _ = wait_for_server()?;
             }
-            "5" => server_connection_settings(root, &profile)?,
+            "5" if cfg!(unix) => server_connection_settings(root, &profile)?,
+            "5" => {
+                println!(
+                    "{}",
+                    style::secondary(
+                        "Persistent connection settings are not available on Windows; direct SSH remains available."
+                    )
+                );
+                let _ = wait_for_server()?;
+            }
             "6" => {
                 if let Err(error) = edit_profile(root, profile) {
                     eprintln!(
