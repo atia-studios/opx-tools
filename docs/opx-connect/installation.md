@@ -19,6 +19,42 @@ PATH behavior: Zsh uses `~/.zshrc` for interactive terminals with the normal `ZD
 
 Uninstall: `bash installers/uninstall.sh`. This removes the executable and exact OPX Connect-managed lines in supported profiles **only if no other files remain in bin**. Manually added lines aren't owned by the installer. Shells already running retain their environment. Open a new terminal to retest.
 
+## Phase 1.7 folder synchronization personal test (macOS)
+
+Rebuild and reinstall the current local release as your ordinary user from the workspace root:
+
+```sh
+cargo build --locked --release -p opx-connect
+binary="$PWD/target/release/opx-connect"
+digest=$(shasum -a 256 < "$binary")
+bash installers/install.sh --version 0.1.0 --binary "$binary" --sha256 "${digest%% *}"
+```
+
+Use the existing registered server; no new authentication setup is needed. Ensure the manager can keep its managed connection active after the interactive dashboard closes: select the server's connection settings and enable its automatic connection if desired. If manager startup is intentionally disabled, start it manually with `opx-connect daemon start`; sync still stops when the manager stops or the server is manually disconnected. For automatic operation after login, use the existing preference-controlled `opx-connect daemon enable` flow. Manager connection auto-start and each sync profile's automatic setting are distinct preferences.
+
+A quick reversible test uses a unique local folder and a unique remote folder. Find the remote default path using `opx-connect files list SERVER_ID . --json`; choose a folder under that returned path, create it with `opx-connect files mkdir SERVER_ID REMOTE_DIRECTORY --json`, then:
+
+```sh
+SERVER_ID='your-registered-server-uuid'
+LOCAL_DIR="$HOME/OPX-Sync-Test-$(date +%Y%m%d-%H%M%S)"
+REMOTE_DIR='/your/verified/remote/home/OPX-Sync-Test-unique'
+mkdir -p "$LOCAL_DIR"
+opx-connect sync add "$SERVER_ID" --name 'Personal sync test' \
+  --local "$LOCAL_DIR" --remote "$REMOTE_DIR" \
+  --direction bidirectional --json
+```
+
+Use the returned sync profile UUID:
+
+```sh
+SYNC_ID='returned-sync-profile-uuid'
+opx-connect sync plan "$SYNC_ID" --json
+opx-connect sync initialize "$SYNC_ID" --confirm --enable --json
+printf 'from Mac\n' > "$LOCAL_DIR/from-mac.txt"
+```
+
+Wait for the next scan (up to about 30 seconds). Confirm `/from-mac.txt` exists in the remote test directory. To test the opposite direction, create a disposable local source file, upload it with `opx-connect files upload SERVER_ID LOCAL_FILE "$REMOTE_DIR/from-linux.txt" --json`, then wait for `$LOCAL_DIR/from-linux.txt` to appear and compare contents. Do not use an existing populated folder for initial testing: differing same-name files are deliberately left as conflicts. Pause and later remove the test profile using its menu, or `opx-connect sync pause "$SYNC_ID" --json` and `opx-connect sync remove "$SYNC_ID" --confirm --json`; profile removal leaves both folders intact. Remove only the unique test folders manually when you have confirmed they contain no needed data.
+
 ## Native Windows (PowerShell)
 
 Use a local Windows x64 or ARM64 executable matching the OS. From the workspace root, for your own trusted build only:

@@ -444,7 +444,23 @@ fn remote_overlaps(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
-fn fingerprint_local(path: &Path, metadata: &fs::Metadata) -> Result<Fingerprint> {
+fn check_cancelled(cancellation: Option<&AtomicBool>) -> Result<()> {
+    if cancellation.is_some_and(|token| token.load(Ordering::Acquire)) {
+        Err(sync_error(
+            "SYNC_CANCELLED",
+            "Synchronization was stopped before the operation completed.",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn fingerprint_local(
+    path: &Path,
+    metadata: &fs::Metadata,
+    cancellation: Option<&AtomicBool>,
+) -> Result<Fingerprint> {
+    check_cancelled(cancellation)?;
     let modified_at = metadata.modified().ok().and_then(epoch_seconds);
     if metadata.is_dir() {
         return Ok(Fingerprint {
@@ -478,6 +494,7 @@ fn fingerprint_local(path: &Path, metadata: &fs::Metadata) -> Result<Fingerprint
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        check_cancelled(cancellation)?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -522,6 +539,7 @@ fn scan_local(
     root: &Path,
     known: &BTreeMap<String, Fingerprint>,
     deep: bool,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<BTreeMap<String, Fingerprint>> {
     let metadata = fs::symlink_metadata(root)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() || root.canonicalize()? != root {
@@ -534,8 +552,10 @@ fn scan_local(
     let mut entries = BTreeMap::new();
     let mut pending = vec![(root.clone(), String::new())];
     while let Some((directory, prefix)) = pending.pop() {
+        check_cancelled(cancellation)?;
         let read = fs::read_dir(&directory)?;
         for entry in read {
+            check_cancelled(cancellation)?;
             if entries.len() >= MAX_SCAN_ENTRIES {
                 return Err(sync_error(
                     "SYNC_SCAN_LIMIT",
@@ -558,6 +578,7 @@ fn scan_local(
                 || name == ".."
                 || name == ".ssh"
                 || name == ".opx"
+                || name.starts_with(".opx-sync-")
                 || name.contains('/')
                 || name.contains('\0')
             {
@@ -576,7 +597,10 @@ fn scan_local(
                         "A local directory resolved outside the configured synchronization root.",
                     ));
                 }
-                entries.insert(relative.clone(), fingerprint_local(&canonical, &metadata)?);
+                entries.insert(
+                    relative.clone(),
+                    fingerprint_local(&canonical, &metadata, cancellation)?,
+                );
                 pending.push((canonical, relative));
             } else if metadata.is_file() {
                 let modified_at = metadata.modified().ok().and_then(epoch_seconds);
@@ -589,7 +613,10 @@ fn scan_local(
                 {
                     entries.insert(relative, previous.clone());
                 } else {
-                    entries.insert(relative, fingerprint_local(&entry_path, &metadata)?);
+                    entries.insert(
+                        relative,
+                        fingerprint_local(&entry_path, &metadata, cancellation)?,
+                    );
                 }
             }
         }
@@ -602,6 +629,7 @@ fn scan_remote(
     profile: &SyncProfile,
     known: &BTreeMap<String, Fingerprint>,
     deep: bool,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<(BTreeMap<String, Fingerprint>, String)> {
     let requested = profile.remote_path.as_bytes();
     if requested.contains(&0) {
@@ -636,6 +664,7 @@ fn scan_remote(
     let mut entries = BTreeMap::new();
     let mut pending = vec![(resolved.clone(), String::new())];
     while let Some((directory, prefix)) = pending.pop() {
+        check_cancelled(cancellation)?;
         let (listed_directory, children) = session.list(&directory)?;
         if !remote_within_root(&resolved, &listed_directory) {
             return Err(sync_error(
@@ -644,13 +673,15 @@ fn scan_remote(
             ));
         }
         for entry in children {
+            check_cancelled(cancellation)?;
             if entries.len() >= MAX_SCAN_ENTRIES {
                 return Err(sync_error(
                     "SYNC_SCAN_LIMIT",
                     "The synchronization tree exceeds the configured 100,000-entry safety bound.",
                 ));
             }
-            if entry.name == ".ssh" || entry.name == ".opx" {
+            if entry.name == ".ssh" || entry.name == ".opx" || entry.name.starts_with(".opx-sync-")
+            {
                 continue;
             }
             if entry.name.is_empty()
@@ -738,7 +769,11 @@ fn scan_remote(
                     let mut hasher = Sha256::new();
                     let mut total = 0u64;
                     let read_result: Result<()> = (|| {
-                        while let Some(chunk) = session.read_chunk(&handle, total, 32 * 1024)? {
+                        loop {
+                            check_cancelled(cancellation)?;
+                            let Some(chunk) = session.read_chunk(&handle, total, 32 * 1024)? else {
+                                break;
+                            };
                             if chunk.is_empty() {
                                 return Err(sync_error(
                                     "SFTP_PROTOCOL_ERROR",
@@ -940,15 +975,17 @@ fn plan(
     remote: &BTreeMap<String, Fingerprint>,
     baseline: &BTreeMap<String, Fingerprint>,
 ) -> Plan {
-    let mut result = Plan::default();
-    result.local_files = local
-        .values()
-        .filter(|entry| entry.entry_type == EntryType::File)
-        .count();
-    result.remote_files = remote
-        .values()
-        .filter(|entry| entry.entry_type == EntryType::File)
-        .count();
+    let mut result = Plan {
+        local_files: local
+            .values()
+            .filter(|entry| entry.entry_type == EntryType::File)
+            .count(),
+        remote_files: remote
+            .values()
+            .filter(|entry| entry.entry_type == EntryType::File)
+            .count(),
+        ..Plan::default()
+    };
     let paths: BTreeSet<_> = local
         .keys()
         .chain(remote.keys())
@@ -1043,9 +1080,6 @@ fn plan(
                         result.download_bytes += remote_value_size(remote, &path);
                         result.operations.push(Operation::Download(path));
                     }
-                } else if local_changed && remote_changed {
-                    result.conflicts.insert(path.clone());
-                    result.operations.push(Operation::Conflict(path));
                 } else if local_changed || remote_changed {
                     result.conflicts.insert(path.clone());
                     result.operations.push(Operation::Conflict(path));
@@ -1338,22 +1372,21 @@ fn find_sync_profile(root: &Path, selector: &str) -> Result<SyncProfile> {
     })
 }
 
-fn build_plan(
-    root: &Path,
-    profile: &SyncProfile,
-) -> Result<(
+type BuiltPlan = (
     BTreeMap<String, Fingerprint>,
     BTreeMap<String, Fingerprint>,
     String,
     SyncState,
     Plan,
     String,
-)> {
+);
+
+fn build_plan(root: &Path, profile: &SyncProfile) -> Result<BuiltPlan> {
     let state = read_state(root, profile.id)?;
     let deep = deep_verification_due(&state);
-    let local = scan_local(&profile.local_path, &state.baseline, deep)?;
+    let local = scan_local(&profile.local_path, &state.baseline, deep, None)?;
     let (_, mut session) = files::open_session(root, &profile.server_id.to_string())?;
-    let (remote, resolved) = scan_remote(&mut session, profile, &state.baseline, deep)?;
+    let (remote, resolved) = scan_remote(&mut session, profile, &state.baseline, deep, None)?;
     let mut computed = plan(&profile.direction, &local, &remote, &state.baseline);
     apply_case_collisions(&mut computed, &local, &remote);
     let snapshot = serde_json::to_vec(&json!({"local":local,"remote":remote,"plan":computed}))
@@ -1388,7 +1421,7 @@ pub fn plan_profile(root: &Path, selector: &str) -> Result<Value> {
     )
 }
 
-fn local_current(path: &Path) -> Result<Option<Fingerprint>> {
+fn local_current(path: &Path, cancellation: Option<&AtomicBool>) -> Result<Option<Fingerprint>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -1396,7 +1429,7 @@ fn local_current(path: &Path) -> Result<Option<Fingerprint>> {
             "SYNC_SYMLINK_SKIPPED",
             "A synchronization destination is a symbolic link; OPX Connect will not follow or replace it.",
         )),
-        Ok(metadata) => Ok(Some(fingerprint_local(path, &metadata)?)),
+        Ok(metadata) => Ok(Some(fingerprint_local(path, &metadata, cancellation)?)),
     }
 }
 
@@ -1408,9 +1441,13 @@ fn remote_current(session: &mut files::SftpSession, path: &[u8]) -> Result<Optio
     }
 }
 
-fn append_remote_name(path: &[u8], suffix: &str) -> Vec<u8> {
-    let mut value = path.to_vec();
-    value.extend_from_slice(suffix.as_bytes());
+fn remote_staging_path(destination: &[u8]) -> Vec<u8> {
+    let parent_end = destination
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map_or(0, |index| index + 1);
+    let mut value = destination[..parent_end].to_vec();
+    value.extend_from_slice(format!(".opx-sync-{}", Uuid::new_v4().simple()).as_bytes());
     value
 }
 
@@ -1421,7 +1458,9 @@ fn upload_one(
     relative: &str,
     expected_source: &Fingerprint,
     expected_destination: Option<&Fingerprint>,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<()> {
+    check_cancelled(cancellation)?;
     let local = local_child(local_root, relative)?;
     let remote = remote_child(remote_root, relative)?;
     let mut options = OpenOptions::new();
@@ -1433,19 +1472,25 @@ fn upload_one(
     }
     let mut source = options.open(&local)?;
     let before = source.metadata()?;
-    if !before.is_file() || !same_content(&fingerprint_local(&local, &before)?, expected_source) {
+    if !before.is_file()
+        || !same_content(
+            &fingerprint_local(&local, &before, cancellation)?,
+            expected_source,
+        )
+    {
         return Err(sync_error(
             "SYNC_SOURCE_CHANGED",
             "The local file changed after planning; no remote destination was replaced.",
         ));
     }
-    let temporary = append_remote_name(&remote, &format!(".opx-sync-{}", Uuid::new_v4().simple()));
+    let temporary = remote_staging_path(&remote);
     let handle = session.open(&temporary, 2 | 8 | 32)?;
     let transfer_result: Result<()> = (|| {
         let mut offset = 0u64;
         let mut hasher = Sha256::new();
         let mut buffer = [0u8; 32 * 1024];
         loop {
+            check_cancelled(cancellation)?;
             let count = source.read(&mut buffer)?;
             if count == 0 {
                 break;
@@ -1476,12 +1521,12 @@ fn upload_one(
         }
         Ok(())
     })();
-    if transfer_result.is_ok() {
-        if let Err(error) = session.fsync(&handle) {
-            let _ = session.close_handle(&handle);
-            let _ = session.remove(&temporary, false);
-            return Err(error);
-        }
+    if transfer_result.is_ok()
+        && let Err(error) = session.fsync(&handle)
+    {
+        let _ = session.close_handle(&handle);
+        let _ = session.remove(&temporary, false);
+        return Err(error);
     }
     let close_result = session.close_handle(&handle);
     if let Err(error) = transfer_result {
@@ -1489,6 +1534,10 @@ fn upload_one(
         return Err(error);
     }
     close_result?;
+    if let Err(error) = check_cancelled(cancellation) {
+        let _ = session.remove(&temporary, false);
+        return Err(error);
+    }
     let current_destination = remote_current(session, &remote)?;
     if current_destination.as_ref().is_some_and(|current| {
         expected_destination.is_none_or(|expected| !same_content(current, expected))
@@ -1500,9 +1549,12 @@ fn upload_one(
             "The remote destination changed after planning; neither version was overwritten.",
         ));
     }
-    if current_destination.is_some() {
-        session.rename_replace(&temporary, &remote)?;
-    } else if let Err(error) = session.rename(&temporary, &remote) {
+    let finalize = if current_destination.is_some() {
+        session.rename_replace(&temporary, &remote)
+    } else {
+        session.rename(&temporary, &remote)
+    };
+    if let Err(error) = finalize {
         let _ = session.remove(&temporary, false);
         return Err(error);
     }
@@ -1516,7 +1568,9 @@ fn download_one(
     relative: &str,
     expected_source: &Fingerprint,
     expected_destination: Option<&Fingerprint>,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<()> {
+    check_cancelled(cancellation)?;
     let remote = remote_child(remote_root, relative)?;
     let local = local_child(local_root, relative)?;
     let before = fingerprint_remote(session, &remote)?;
@@ -1532,14 +1586,20 @@ fn download_one(
             "The local destination has no parent directory.",
         )
     })?;
-    ensure_local_parent(local_root, parent)?;
-    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    ensure_local_parent(local_root, &local)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".opx-sync-")
+        .tempfile_in(parent)?;
     let mut output = temp.reopen()?;
     let handle = session.open(&remote, 1)?;
     let transfer_result: Result<()> = (|| {
         let mut hasher = Sha256::new();
         let mut offset = 0u64;
-        while let Some(chunk) = session.read_chunk(&handle, offset, 32 * 1024)? {
+        loop {
+            check_cancelled(cancellation)?;
+            let Some(chunk) = session.read_chunk(&handle, offset, 32 * 1024)? else {
+                break;
+            };
             if chunk.is_empty() {
                 return Err(sync_error(
                     "SFTP_PROTOCOL_ERROR",
@@ -1570,6 +1630,7 @@ fn download_one(
     let close_result = session.close_handle(&handle);
     transfer_result?;
     close_result?;
+    check_cancelled(cancellation)?;
     let after = fingerprint_remote(session, &remote)?;
     if !same_content(&after, expected_source) {
         return Err(sync_error(
@@ -1577,7 +1638,7 @@ fn download_one(
             "The remote file changed before download finalization; the staged local file was discarded.",
         ));
     }
-    let current_destination = local_current(&local)?;
+    let current_destination = local_current(&local, cancellation)?;
     if current_destination.as_ref().is_some_and(|current| {
         expected_destination.is_none_or(|expected| !same_content(current, expected))
     }) || current_destination.is_none() != expected_destination.is_none()
@@ -1587,6 +1648,7 @@ fn download_one(
             "The local destination changed after planning; neither version was overwritten.",
         ));
     }
+    check_cancelled(cancellation)?;
     drop(output);
     if current_destination.is_some() {
         temp.persist(&local)
@@ -1605,16 +1667,15 @@ fn execute_plan(
     local: &BTreeMap<String, Fingerprint>,
     remote: &BTreeMap<String, Fingerprint>,
     computed: &Plan,
+    cancellation: Option<&AtomicBool>,
 ) -> Result<usize> {
     let mut completed = 0usize;
     for operation in &computed.operations {
+        check_cancelled(cancellation)?;
         match operation {
             Operation::CreateLocalDirectory(relative) => {
                 let destination = local_child(&profile.local_path, relative)?;
-                let parent = destination.parent().ok_or_else(|| {
-                    sync_error("SYNC_PATH_INVALID", "The local directory has no parent.")
-                })?;
-                ensure_local_parent(&profile.local_path, parent)?;
+                ensure_local_parent(&profile.local_path, &destination)?;
                 match fs::create_dir(&destination) {
                     Ok(()) => completed += 1,
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1655,6 +1716,7 @@ fn execute_plan(
                     relative,
                     source,
                     remote.get(relative),
+                    cancellation,
                 )?;
                 completed += 1;
             }
@@ -1662,11 +1724,6 @@ fn execute_plan(
                 let Some(source) = remote.get(relative) else {
                     continue;
                 };
-                let destination = local_child(&profile.local_path, relative)?;
-                let parent = destination.parent().ok_or_else(|| {
-                    sync_error("SYNC_PATH_INVALID", "The local destination has no parent.")
-                })?;
-                ensure_local_parent(&profile.local_path, parent)?;
                 download_one(
                     session,
                     &profile.local_path,
@@ -1674,6 +1731,7 @@ fn execute_plan(
                     relative,
                     source,
                     local.get(relative),
+                    cancellation,
                 )?;
                 completed += 1;
             }
@@ -1688,6 +1746,7 @@ fn run_pass(
     profile: &SyncProfile,
     allow_uninitialized: bool,
     expected_token: Option<&str>,
+    cancellation: Option<&Arc<AtomicBool>>,
 ) -> Result<Value> {
     if !profile.initialized && !allow_uninitialized {
         return Err(sync_error(
@@ -1696,11 +1755,23 @@ fn run_pass(
         ));
     }
     let _state_lock = lock_state(root, profile.id)?;
+    let cancellation_ref = cancellation.map(Arc::as_ref);
+    check_cancelled(cancellation_ref)?;
     let state = read_state(root, profile.id)?;
     let deep = deep_verification_due(&state);
-    let local = scan_local(&profile.local_path, &state.baseline, deep)?;
-    let (_, mut session) = files::open_session(root, &profile.server_id.to_string())?;
-    let (remote, remote_root) = scan_remote(&mut session, profile, &state.baseline, deep)?;
+    let local = scan_local(&profile.local_path, &state.baseline, deep, cancellation_ref)?;
+    let (_, mut session) = files::open_session_with_cancellation(
+        root,
+        &profile.server_id.to_string(),
+        cancellation.cloned(),
+    )?;
+    let (remote, remote_root) = scan_remote(
+        &mut session,
+        profile,
+        &state.baseline,
+        deep,
+        cancellation_ref,
+    )?;
     let mut computed = plan(&profile.direction, &local, &remote, &state.baseline);
     apply_case_collisions(&mut computed, &local, &remote);
     if let Some(expected_token) = expected_token {
@@ -1726,9 +1797,11 @@ fn run_pass(
         &local,
         &remote,
         &computed,
+        cancellation_ref,
     )?;
-    let local_after = scan_local(&profile.local_path, &local, false)?;
-    let (remote_after, _) = scan_remote(&mut session, profile, &remote, false)?;
+    check_cancelled(cancellation_ref)?;
+    let local_after = scan_local(&profile.local_path, &local, false, cancellation_ref)?;
+    let (remote_after, _) = scan_remote(&mut session, profile, &remote, false, cancellation_ref)?;
     let mut actual = plan(
         &profile.direction,
         &local_after,
@@ -1738,10 +1811,11 @@ fn run_pass(
     apply_case_collisions(&mut actual, &local_after, &remote_after);
     let mut next = state;
     for (path, local_entry) in &local_after {
-        if let Some(remote_entry) = remote_after.get(path) {
-            if !actual.case_collisions.contains(path) && same_content(local_entry, remote_entry) {
-                next.baseline.insert(path.clone(), local_entry.clone());
-            }
+        if let Some(remote_entry) = remote_after.get(path)
+            && !actual.case_collisions.contains(path)
+            && same_content(local_entry, remote_entry)
+        {
+            next.baseline.insert(path.clone(), local_entry.clone());
         }
     }
     next.conflicts = actual.conflicts;
@@ -1787,7 +1861,7 @@ pub fn initialize(root: &Path, selector: &str, confirm: bool, enable: bool) -> R
             "The synchronization plan changed after review. Run sync plan again and review the updated plan.",
         ));
     }
-    let result = run_pass(root, &profile, true, Some(reviewed_token))?;
+    let result = run_pass(root, &profile, true, Some(reviewed_token), None)?;
     let _lock = lock_profiles(root)?;
     let mut profiles = read_profiles(root)?;
     let saved = profiles
@@ -1808,13 +1882,20 @@ pub fn initialize(root: &Path, selector: &str, confirm: bool, enable: bool) -> R
 
 pub fn run_now(root: &Path, selector: &str) -> Result<Value> {
     let profile = find_sync_profile(root, selector)?;
+    let (application, _) = crate::config::load(root)?;
+    if application.background_manager.paused {
+        return Err(sync_error(
+            "SYNC_MANAGER_PAUSED",
+            "The connection manager is globally paused; resume it before requesting synchronization.",
+        ));
+    }
     if profile.paused {
         return Err(sync_error(
             "SYNC_PROFILE_PAUSED",
             "Resume the synchronization profile before requesting a run.",
         ));
     }
-    run_pass(root, &profile, false, None)
+    run_pass(root, &profile, false, None, None)
 }
 
 pub fn run(root: &Path, action: SyncAction) -> Result<Value> {
@@ -1903,7 +1984,7 @@ pub fn manager_worker(root: PathBuf, stop: Arc<AtomicBool>) {
                     {
                         continue;
                     }
-                    match run_pass(&root, &profile, false, None) {
+                    match run_pass(&root, &profile, false, None, Some(&stop)) {
                         Ok(_) => {
                             backoff.remove(&profile.id);
                             next_run.insert(
@@ -1913,6 +1994,9 @@ pub fn manager_worker(root: PathBuf, stop: Arc<AtomicBool>) {
                             );
                         }
                         Err(error) => {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
                             if let Ok(mut state) = read_state(&root, profile.id) {
                                 state.last_error = Some(error.1.to_owned());
                                 let _ = write_state(&root, profile.id, &state);

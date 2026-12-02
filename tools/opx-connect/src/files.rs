@@ -12,6 +12,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
@@ -178,10 +179,14 @@ pub(crate) struct SftpSession {
     next_id: u32,
     posix_rename: bool,
     fsync_extension: bool,
+    cancellation: Option<Arc<AtomicBool>>,
 }
 
 impl SftpSession {
-    fn connect(profile: &crate::config::Profile) -> Result<Self> {
+    fn connect_with_cancellation(
+        profile: &crate::config::Profile,
+        cancellation: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
         profile.authentication.validate_selected_identity()?;
         ssh::validate_identity_file(profile.authentication.selected_identity_file())?;
         let fingerprint = profile.verification.host_key_fingerprint.as_deref().ok_or_else(|| {
@@ -278,6 +283,7 @@ impl SftpSession {
             next_id: 1,
             posix_rename: false,
             fsync_extension: false,
+            cancellation,
         };
         session.write_packet(&[1, 0, 0, 0, 3])?;
         let (kind, payload) = session.read_packet(SFTP_INIT_TIMEOUT)?;
@@ -401,6 +407,17 @@ impl SftpSession {
     fn read_exact_timeout(&mut self, size: usize, timeout: Duration) -> Result<Vec<u8>> {
         let deadline = Instant::now() + timeout;
         while self.buffered.len() < size {
+            if self
+                .cancellation
+                .as_ref()
+                .is_some_and(|token| token.load(Ordering::Acquire))
+            {
+                return Err(err(
+                    "SYNC_CANCELLED",
+                    "Synchronization was stopped before the SFTP operation completed.",
+                    38,
+                ));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(err(
@@ -409,7 +426,10 @@ impl SftpSession {
                     37,
                 ));
             }
-            match self.receiver.recv_timeout(remaining) {
+            match self
+                .receiver
+                .recv_timeout(remaining.min(Duration::from_millis(100)))
+            {
                 Ok(Ok(bytes)) if bytes.is_empty() => {
                     return Err(self.classify_failure(
                         "The SSH/SFTP subprocess closed before the operation completed.",
@@ -421,6 +441,7 @@ impl SftpSession {
                         self.classify_failure("The SSH/SFTP subprocess stopped unexpectedly.")
                     );
                 }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(err(
                         "TRANSFER_TIMEOUT",
@@ -928,8 +949,16 @@ pub(crate) fn open_session(
     root: &Path,
     selector: &str,
 ) -> Result<(crate::config::Profile, SftpSession)> {
+    open_session_with_cancellation(root, selector, None)
+}
+
+pub(crate) fn open_session_with_cancellation(
+    root: &Path,
+    selector: &str,
+    cancellation: Option<Arc<AtomicBool>>,
+) -> Result<(crate::config::Profile, SftpSession)> {
     let profile = cli::find_profile(root, selector)?;
-    let session = SftpSession::connect(&profile)?;
+    let session = SftpSession::connect_with_cancellation(&profile, cancellation)?;
     Ok((profile, session))
 }
 fn local_path_text(path: &Path) -> Result<String> {

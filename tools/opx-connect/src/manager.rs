@@ -407,7 +407,15 @@ pub fn manager_run(root: &Path) -> Result<()> {
         thread::sleep(TICK_INTERVAL);
     }
     sync_stop.store(true, Ordering::Release);
-    let _ = sync_worker.join();
+    let sync_shutdown_deadline = Instant::now() + Duration::from_secs(2);
+    while !sync_worker.is_finished() && Instant::now() < sync_shutdown_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if sync_worker.is_finished() {
+        let _ = sync_worker.join();
+    } else {
+        drop(sync_worker);
+    }
     for entry in entries.values_mut() {
         cancel_attempt(entry);
     }

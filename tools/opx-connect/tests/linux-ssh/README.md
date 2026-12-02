@@ -155,3 +155,14 @@ OPX_CONNECT_BIN="$PWD/target/release/opx-connect" bash tools/opx-connect/tests/l
 ```
 
 The script starts only this disposable fixture, checks the Docker host key against its fixture fingerprint, creates a unique temporary OPX home and Ed25519 identity, and provisions only that test public key into the disposable `opx-test` account. It checks JSON listing and metadata, default-home resolution, mkdir, special/Unicode names, raw/JSON text reads, text and 10 MiB binary upload/download and SHA-256 equality, duplicate rejection, explicit overwrite, remote permission denial, direct SFTP while the managed connection is active, and strict rejection after fixture host-key rotation. A trap restores the fixture's original host key, removes the test key and UUID-scoped remote directory, stops the test manager, and deletes only its temporary home. It never reads the fixture password or accesses a personal server. Run only against this repository's disposable containers; do not adapt it to a production host.
+
+## Phase 1.7 folder synchronization acceptance
+
+Build the release executable and run the isolated synchronization test:
+
+```sh
+cargo build --locked --release -p opx-connect
+OPX_CONNECT_BIN="$PWD/target/release/opx-connect" bash tools/opx-connect/tests/linux-ssh/sync-acceptance.sh
+```
+
+The script verifies the fixture host identity independently, creates a unique temporary home/key and UUID-scoped local/remote roots, and removes only those test resources. It exercises initial differing-file conflicts, bidirectional nested text and 10 MiB binary transfers, local-to-remote and remote-to-local profiles, simultaneous-change conflict preservation, deletion preservation, interrupted remote replacement, bounded manager shutdown during a staged replacement, profile persistence, and automatic synchronization after foreground CLI exit. It starts the fixture through its existing scoped Compose project and never accesses personal server data or SSH identities.
