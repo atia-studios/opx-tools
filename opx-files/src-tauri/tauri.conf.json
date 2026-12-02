@@ -32,7 +32,8 @@
     "shortDescription": "Browse remote files through OPX Connect",
     "longDescription": "A native remote file browser powered by OPX Connect and OpenSSH SFTP.",
     "macOS": {
-      "minimumSystemVersion": "12.0"
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-"
     }
   }
 }
