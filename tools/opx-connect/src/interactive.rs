@@ -806,6 +806,13 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                     Ok(status) if status.success() => {
                         println!("{}", style::success("[PASS] SSH session closed."));
                     }
+                    Ok(status) if status.code() == Some(255) => println!(
+                        "{} {}",
+                        style::warning("[WARN]"),
+                        style::primary(
+                            "OpenSSH closed the terminal with status 255. The documented ~. escape can produce this while the manager-owned connection remains connected."
+                        )
+                    ),
                     Ok(status) => {
                         let reason = status.code().map_or_else(
                             || "the process ended without an exit code (possibly a signal)".into(),
@@ -825,27 +832,26 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
             }
             "2" | "3" => {
                 profile.authentication.validate_selected_identity()?;
-                let outcome = setup::verify_interactively_with_identity(
-                    &profile.details(),
-                    profile.authentication.selected_identity_file(),
+                match cli::run_profile_test_mode(
+                    root,
+                    &profile.id.to_string(),
                     true,
-                );
-                if outcome
-                    .as_ref()
-                    .is_err_and(|error| error.code == "OPERATION_CANCELLED")
-                {
-                    println!(
+                    true,
+                    true,
+                    false,
+                ) {
+                    Ok(_) => {}
+                    Err(error) if error.1 == "OPERATION_CANCELLED" => println!(
                         "{}",
                         style::secondary(
                             "Connection test cancelled; the saved verification result is unchanged."
                         )
-                    );
-                } else if let Err(error) = update_verification(root, &profile, outcome) {
-                    eprintln!(
+                    ),
+                    Err(error) => eprintln!(
                         "{}: {}",
                         style::stderr_error(error.1),
                         style::stderr_primary(error.2)
-                    );
+                    ),
                 }
                 let _ = wait_for_server()?;
             }

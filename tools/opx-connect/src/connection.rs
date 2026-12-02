@@ -193,7 +193,7 @@ pub fn open_ssh_session_reusing(
         style::primary("You are about to enter your server's terminal."),
         style::secondary("Type exit and press Enter, or press Ctrl+D at the shell prompt."),
         style::secondary(
-            "Enter, then ~. closes this terminal channel; the manager-owned connection remains separate."
+            "Enter, then ~. closes this terminal channel; OpenSSH returns a nonzero status, but the manager-owned connection stays connected."
         ),
         style::separator("----------------------------------------"),
         style::progress("Opening SSH terminal..."),
