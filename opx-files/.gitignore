@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/generated-icons/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
