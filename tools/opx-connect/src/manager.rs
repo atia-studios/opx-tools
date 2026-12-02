@@ -7,7 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -307,6 +307,12 @@ pub fn manager_run(root: &Path) -> Result<()> {
         entries.insert(entry.profile.id, entry);
     }
     let mut paused = application.background_manager.paused;
+    let mut events = VecDeque::with_capacity(100);
+    push_event(&mut events, "INFO", "Connection manager started");
+    let mut observed_states: HashMap<Uuid, String> = entries
+        .iter()
+        .map(|(id, entry)| (*id, entry.state.clone()))
+        .collect();
     let (attempt_tx, attempt_rx) = mpsc::channel();
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut shutdown = false;
@@ -341,6 +347,7 @@ pub fn manager_run(root: &Path) -> Result<()> {
                                     &mut entries,
                                     &mut paused,
                                     auto_start,
+                                    &mut events,
                                 ) {
                                     Ok((data, stop)) => {
                                         shutdown = stop;
@@ -383,6 +390,15 @@ pub fn manager_run(root: &Path) -> Result<()> {
         }
         apply_attempt_results(&mut entries, &attempt_rx);
         tick(root, &mut entries, paused, &attempt_tx, &mut workers);
+        for (id, entry) in &entries {
+            if observed_states.get(id) != Some(&entry.state) {
+                if let Some(message) = event_message(&entry.profile.name, &entry.state) {
+                    push_event(&mut events, event_level(&entry.state), &message);
+                }
+                observed_states.insert(*id, entry.state.clone());
+            }
+        }
+        observed_states.retain(|id, _| entries.contains_key(id));
         thread::sleep(TICK_INTERVAL);
     }
     for entry in entries.values_mut() {
@@ -611,6 +627,7 @@ fn handle_request(
     entries: &mut HashMap<Uuid, RuntimeEntry>,
     paused: &mut bool,
     auto_start: bool,
+    events: &mut VecDeque<Value>,
 ) -> Result<(Value, bool)> {
     match request.operation.as_str() {
         "reuse" => {
@@ -669,6 +686,10 @@ fn handle_request(
                 false,
             ))
         }
+        "events" => Ok((
+            json!({"events":events.iter().rev().cloned().collect::<Vec<_>>() }),
+            false,
+        )),
         "status" | "server_status" => {
             let data = status_data(entries, *paused, auto_start);
             if request.operation == "server_status" {
@@ -707,6 +728,11 @@ fn handle_request(
                 entry.state = "connecting".into();
                 entry.retry_at = Some(Instant::now());
                 entry.last_error = None;
+                push_event(
+                    events,
+                    "INFO",
+                    &format!("{}: connection requested", entry.profile.name),
+                );
             }
             Ok((entry_status(entry), false))
         }
@@ -719,6 +745,11 @@ fn handle_request(
             entry.state = "disconnecting".into();
             stop_entry(entry);
             entry.state = "disconnected".into();
+            push_event(
+                events,
+                "INFO",
+                &format!("{}: manually disconnected", entry.profile.name),
+            );
             Ok((entry_status(entry), false))
         }
         "pause" => {
@@ -729,6 +760,7 @@ fn handle_request(
                 entry.retry_at = None;
                 entry.state = "paused".into();
             }
+            push_event(events, "WARN", "All managed connections paused");
             Ok((status_data(entries, *paused, auto_start), false))
         }
         "resume" => {
@@ -745,13 +777,17 @@ fn handle_request(
                     entry.state = "disconnected".into();
                 }
             }
+            push_event(events, "INFO", "Managed connections resumed");
             Ok((status_data(entries, *paused, auto_start), false))
         }
         "reload" => {
             reconcile(root, entries, *paused);
             Ok((status_data(entries, *paused, auto_start), false))
         }
-        "shutdown" => Ok((json!({"state":"stopping"}), true)),
+        "shutdown" => {
+            push_event(events, "WARN", "Connection manager stopping");
+            Ok((json!({"state":"stopping"}), true))
+        }
         "capabilities" => Ok((
             json!({"persistent_connection":true,"connection_reuse":true,"manager_platform_runtime_verified":false,"automatic_startup":false,"ipc":"unix_domain_socket","protocol_version":PROTOCOL_VERSION}),
             false,
@@ -789,6 +825,40 @@ fn resolve_id(entries: &HashMap<Uuid, RuntimeEntry>, selector: Option<&str>) -> 
         ));
     }
     Ok(first)
+}
+
+fn push_event(events: &mut VecDeque<Value>, level: &str, message: &str) {
+    if events.len() == 100 {
+        events.pop_front();
+    }
+    events.push_back(json!({
+        "timestamp": config::now_timestamp(),
+        "level": level,
+        "message": message.chars().take(240).collect::<String>()
+    }));
+}
+
+fn event_level(state: &str) -> &'static str {
+    match state {
+        "security_blocked" | "authentication_required" | "unreachable" | "error" => "WARN",
+        _ => "INFO",
+    }
+}
+
+fn event_message(name: &str, state: &str) -> Option<String> {
+    let action = match state {
+        "connected" => "connected",
+        "connecting" => "connecting",
+        "reconnecting" => "reconnecting",
+        "authentication_required" => "authentication required",
+        "security_blocked" => "blocked by host identity verification",
+        "unreachable" => "unreachable",
+        "paused" => "paused",
+        "disconnected" => "disconnected",
+        "error" => "connection error",
+        _ => return None,
+    };
+    Some(format!("{name}: {action}"))
 }
 
 fn status_data(entries: &HashMap<Uuid, RuntimeEntry>, paused: bool, auto_start: bool) -> Value {
@@ -1353,8 +1423,32 @@ pub fn reusable_connection_if_available(
 pub fn manager_status(root: &Path) -> Result<Value> {
     request(root, "status", None)
 }
+pub fn recent_events(root: &Path) -> Result<Value> {
+    request(root, "events", None)
+}
 pub fn stop(root: &Path) -> Result<Value> {
-    request(root, "shutdown", None)
+    let response = match request(root, "shutdown", None) {
+        Ok(response) => response,
+        Err(error) if error.1 == "IPC_INVALID_RESPONSE" => json!({"state":"stopping"}),
+        Err(error) => return Err(error),
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match request(root, "status", None) {
+            Err(error) if error.1 == "MANAGER_NOT_RUNNING" => return Ok(response),
+            Err(error) if error.1 == "IPC_INVALID_RESPONSE" => {
+                thread::sleep(Duration::from_millis(50))
+            }
+            Err(error) => return Err(error),
+            Ok(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Err(Error(
+        27,
+        "MANAGER_STOP_TIMEOUT",
+        "The manager accepted shutdown but did not release its IPC endpoint within three seconds.",
+        None,
+    ))
 }
 
 pub fn run_cli(
@@ -1500,6 +1594,18 @@ mod tests {
             entry.desired = true;
         }
         assert!(!entry.desired);
+    }
+
+    #[test]
+    fn recent_event_history_is_bounded_and_contains_only_event_metadata() {
+        let mut events = VecDeque::with_capacity(100);
+        for index in 0..105 {
+            push_event(&mut events, "INFO", &format!("event {index}"));
+        }
+        assert_eq!(events.len(), 100);
+        assert_eq!(events.front().unwrap()["message"], "event 5");
+        assert_eq!(events.back().unwrap()["message"], "event 104");
+        assert!(events.front().unwrap().get("timestamp").is_some());
     }
 
     #[test]

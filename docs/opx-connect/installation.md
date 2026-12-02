@@ -55,9 +55,21 @@ For a prebuilt release omit Cargo and use an authenticated expected digest inste
 
    Exit and restart `opx-connect`; the server should remain on the dashboard. Select it to inspect cached information, open and close the SSH terminal, test the connection, and refresh server information. Before SSH takes control, OPX Connect explains `exit`, Ctrl+D at the shell prompt, and the OpenSSH emergency escape: press Enter, then type `~.` at the start of a line. Ctrl+C retains its ordinary remote-terminal behavior; it is not a disconnect shortcut. Closing the session returns to the selected server screen. Choose Edit server details to open the field submenu; select only the field to change and press Enter at its prompt to keep that field unchanged. A rename should save locally without reconnecting. A changed address, username or port must verify before replacing the original endpoint; failure must leave the original profile intact. Add a second server to check duplicate detection and multi-profile navigation. Remove a profile only after reading the confirmation; this deletes only the local OPX profile, not SSH trust or remote files. Removing the last profile returns the application to onboarding.
 
-3. To exercise safe failure recovery, use only a server you own or are authorized to test. Enter an incorrect SSH port or username in setup or profile editing. Temporary network failures retry three times per cycle (2-second, then 5-second waits); `q` cancels a wait, while the final options allow unlimited manual retry, edit, or cancel. Authentication rejection and changed host identity are not auto-retried. Existing known-host trust is never bypassed or silently replaced.
+3. Phase 1.5.3 dashboard acceptance is designed for a disposable isolated fixture profile. Build the release executable but do not replace an approved installation; use a separate `HOME`/OPX root and never point at production keys or registry. With Docker Desktop already running, start the bundled localhost-only fixtures via `tools/opx-connect/tests/linux-ssh/environment.sh start-two`. Independently compare `fingerprint` and `fingerprint-second`; use the fixture's `environment.sh` and README for its isolated `HOME`, test identities, ports and restore/cleanup steps. In that isolated terminal run:
 
-4. The explicit endpoint command is independent and never registers a profile:
+   ```sh
+   cargo build --locked --release -p opx-connect
+   export HOME="$PWD/tools/opx-connect/tests/linux-ssh/.state/opx-home"
+   unset SSH_AUTH_SOCK
+   target/release/opx-connect daemon start
+   target/release/opx-connect
+   ```
+
+   Register only the disposable fixture servers through the normal verified onboarding. Exercise dashboard refresh, Connect/Disconnect, connection settings, manager pause/resume, recent events, and SSH terminal open/exit; inspect each reported state. Stop from Connection manager only after reading the warning, or use `target/release/opx-connect daemon stop`. Confirm direct SSH test remains available after manager stop. Manager events are in-memory only, and manager startup here is an explicit process launch, not OS login startup. This is preparation for controlled personal visual acceptance; no aesthetic approval is implied. Fixture Docker tests are optional and do not use personal SSH authorization or production settings.
+
+4. To exercise safe failure recovery, use only a server you own or are authorized to test. Enter an incorrect SSH port or username in setup or profile editing. Temporary network failures retry three times per cycle (2-second, then 5-second waits); `q` cancels a wait, while the final options allow unlimited manual retry, edit, or cancel. Authentication rejection and changed host identity are not auto-retried. Existing known-host trust is never bypassed or silently replaced.
+
+5. The explicit endpoint command is independent and never registers a profile:
 
    ```sh
    opx-connect test --host YOUR_HOST --username YOUR_USER --port 22

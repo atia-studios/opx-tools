@@ -33,8 +33,157 @@ fn safe(value: &str) -> String {
     value.escape_default().to_string()
 }
 
+struct ManagerSnapshot {
+    status: Option<serde_json::Value>,
+    unavailable_label: &'static str,
+}
+
+fn manager_snapshot(root: &Path) -> ManagerSnapshot {
+    match manager::manager_status(root) {
+        Ok(status) => ManagerSnapshot {
+            status: Some(status),
+            unavailable_label: "Running",
+        },
+        Err(error) if error.1 == "MANAGER_NOT_RUNNING" => ManagerSnapshot {
+            status: None,
+            unavailable_label: "Stopped",
+        },
+        Err(_) => ManagerSnapshot {
+            status: None,
+            unavailable_label: "Unavailable",
+        },
+    }
+}
+
+fn manager_server(
+    status: Option<&serde_json::Value>,
+    id: uuid::Uuid,
+) -> Option<&serde_json::Value> {
+    status?
+        .get("servers")?
+        .as_array()?
+        .iter()
+        .find(|server| server["id"] == id.to_string())
+}
+
+fn connection_state(
+    profile: &config::Profile,
+    status: Option<&serde_json::Value>,
+    unavailable_label: &str,
+) -> String {
+    let Some(manager) = status else {
+        return unavailable_label.into();
+    };
+    if manager
+        .pointer("/manager/paused")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return "Paused".into();
+    }
+    manager_server(Some(manager), profile.id)
+        .and_then(|server| server.pointer("/connection/state"))
+        .and_then(serde_json::Value::as_str)
+        .map(state_label)
+        .unwrap_or_else(|| "Disconnected".into())
+}
+
+fn state_label(state: &str) -> String {
+    match state {
+        "connected" => style::success("Connected"),
+        "connecting" => style::progress("Connecting"),
+        "reconnecting" => style::warning("Reconnecting"),
+        "authentication_required" => style::warning("Authentication required"),
+        "security_blocked" => style::error("Security blocked"),
+        "unreachable" => style::error("Unreachable"),
+        "paused" => style::warning("Paused"),
+        "disconnecting" => style::progress("Disconnecting"),
+        "error" => style::error("Connection error"),
+        _ => style::secondary("Disconnected").to_string(),
+    }
+}
+
+fn offer_auto_connect_for_new_profiles(root: &Path, previous: &config::Registry) -> Result<()> {
+    let (_, current) = config::load(root)?;
+    for profile in current
+        .servers
+        .iter()
+        .filter(|profile| !previous.servers.iter().any(|old| old.id == profile.id))
+    {
+        println!(
+            "\n{}\n\nWould you like OPX Connect to keep this server connected automatically?\n{}\n{}",
+            style::success("Your server has been successfully added."),
+            style::option("[1] Enable automatic connection"),
+            style::option("[2] Keep manual connection")
+        );
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        if input::read_line()
+            .as_deref()
+            .is_some_and(|answer| answer.trim() == "1")
+        {
+            let mut replacement = profile.clone();
+            replacement.connection.auto_connect = true;
+            config::replace_profile(root, profile, replacement)?;
+            notify_registry_reload(root);
+            if manager_snapshot(root).status.is_some() {
+                println!(
+                    "{}",
+                    style::secondary(
+                        "The manager received the preference; check the server screen for its actual connection state."
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    style::secondary("The preference is saved. Start the manager to apply it.")
+                );
+            }
+            let _ = wait_for_menu()?;
+        }
+    }
+    Ok(())
+}
+
 fn dashboard(root: &Path, registry: &config::Registry) -> Result<Option<uuid::Uuid>> {
+    let status = manager_snapshot(root);
     heading();
+    match status.status.as_ref() {
+        Some(value) => {
+            let paused = value
+                .pointer("/manager/paused")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let servers = value
+                .get("servers")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let active = servers
+                .iter()
+                .filter(|server| {
+                    server
+                        .pointer("/connection/state")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("connected")
+                })
+                .count();
+            println!(
+                "Connection manager: {}\nActive connections: {} of {}\n",
+                if paused {
+                    style::warning("Running — paused")
+                } else {
+                    style::success("Running")
+                },
+                active,
+                servers.len()
+            );
+        }
+        None => println!(
+            "Connection manager: {}\n",
+            style::secondary(status.unavailable_label)
+        ),
+    }
     println!(
         "{} ({})\n",
         style::primary("YOUR SERVERS"),
@@ -55,34 +204,53 @@ fn dashboard(root: &Path, registry: &config::Registry) -> Result<Option<uuid::Uu
             || "Unavailable".into(),
             |value| server_info::format_bytes(value.memory_total_bytes),
         );
+        let state = connection_state(profile, status.status.as_ref(), status.unavailable_label);
+        let retry = manager_server(status.status.as_ref(), profile.id)
+            .and_then(|server| server.pointer("/connection/next_retry_seconds"))
+            .and_then(serde_json::Value::as_u64);
         println!(
-            "{} {}\n    {}:{}\n    Last-known information: {} {} | {} CPU cores | {} RAM\n    Last connection: {}\n",
+            "{} {}\n    Cached information: {} {} | {} CPU cores | {} RAM\n    Connection: {}{}\n    Automatic connection: {}\n",
             style::option(&format!("[{}]", index + 1)),
             style::primary(&safe(&profile.name)),
-            style::secondary(&safe(&profile.host)),
-            style::secondary(&profile.port.to_string()),
             style::secondary(&safe(os)),
             style::secondary(&safe(version)),
             style::secondary(&cores),
             style::secondary(&memory),
-            style::secondary(&safe(&status_label(profile))),
+            state,
+            retry.map_or(String::new(), |seconds| format!(
+                " — next attempt in {seconds}s"
+            )),
+            if profile.connection.auto_connect {
+                "Enabled"
+            } else {
+                "Disabled (manual connection)"
+            }
         );
     }
     let add = registry.servers.len() + 1;
-    let doctor = add + 1;
-    let settings = add + 2;
-    let exit = add + 3;
+    let manager_option = add + 1;
+    let refresh = add + 2;
+    let doctor = add + 3;
+    let settings = add + 4;
+    let exit = add + 5;
     println!(
-        "{}\n\n{} {}\n{} {}\n{} {}\n{} {}",
+        "{}\n\n{} {}\n{} {}\n{} {}\n{} {}\n{} {}",
         style::separator("----------------------------------------"),
         style::option(&format!("[{add}]")),
         style::primary("Add another server"),
+        style::option(&format!("[{manager_option}]")),
+        style::primary("Connection manager"),
+        style::option(&format!("[{refresh}]")),
+        style::primary("Refresh dashboard"),
         style::option(&format!("[{doctor}]")),
         style::primary("System diagnostics"),
         style::option(&format!("[{settings}]")),
-        style::primary("Settings"),
+        style::primary("Settings")
+    );
+    println!(
+        "{} {}",
         style::option(&format!("[{exit}]")),
-        style::primary("Exit"),
+        style::primary("Exit")
     );
     print!("\n{} ", style::primary("Select an option:"));
     io::stdout().flush()?;
@@ -105,7 +273,13 @@ fn dashboard(root: &Path, registry: &config::Registry) -> Result<Option<uuid::Uu
                 style::stderr_primary(error.2)
             );
             let _ = wait_for_menu()?;
+        } else {
+            offer_auto_connect_for_new_profiles(root, registry)?;
         }
+    } else if number == manager_option {
+        connection_manager_menu(root)?;
+    } else if number == refresh {
+        return Ok(Some(uuid::Uuid::nil()));
     } else if number == doctor {
         if let Err(error) = cli::run("doctor", root, true, true) {
             eprintln!(
@@ -124,6 +298,245 @@ fn dashboard(root: &Path, registry: &config::Registry) -> Result<Option<uuid::Uu
         return Ok(None);
     }
     Ok(Some(uuid::Uuid::nil()))
+}
+
+fn connection_manager_menu(root: &Path) -> Result<()> {
+    loop {
+        let status = manager_snapshot(root);
+        println!("\n{}", style::brand("OPX CONNECT — CONNECTION MANAGER"));
+        if let Some(status) = &status.status {
+            let servers = status
+                .get("servers")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let paused = status
+                .pointer("/manager/paused")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let count = |state: &str| {
+                servers
+                    .iter()
+                    .filter(|server| {
+                        server
+                            .pointer("/connection/state")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(state)
+                    })
+                    .count()
+            };
+            println!(
+                "\nManager status: {}\nRegistered servers: {}\nConnected: {}\nReconnecting: {}\nDisconnected: {}\n",
+                if paused {
+                    "Running — paused"
+                } else {
+                    "Running"
+                },
+                servers.len(),
+                count("connected"),
+                count("reconnecting") + count("connecting"),
+                count("disconnected")
+            );
+            if paused {
+                println!(
+                    "{}\n{}\n{}\n{}",
+                    style::option("[1] Resume all managed connections"),
+                    style::option("[2] Refresh connection status"),
+                    style::option("[3] Recent connection events"),
+                    style::option("[4] Stop manager")
+                );
+            } else {
+                println!(
+                    "{}\n{}\n{}\n{}",
+                    style::option("[1] Pause all managed connections"),
+                    style::option("[2] Refresh connection status"),
+                    style::option("[3] Recent connection events"),
+                    style::option("[4] Stop manager")
+                );
+            }
+            println!("{}", style::option("[5] Back to dashboard"));
+        } else {
+            println!(
+                "\nManager status: {}\n\nThe manager is not responding to local IPC.",
+                style::secondary(status.unavailable_label)
+            );
+            println!(
+                "{}\n{}",
+                style::option("[1] Start background manager"),
+                style::option("[2] Back to dashboard")
+            );
+        }
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        let Some(choice) = input::read_line() else {
+            return Ok(());
+        };
+        match (status.status.is_some(), choice.trim()) {
+            (false, "1") => {
+                match manager::start(root) {
+                    Ok(_) => println!(
+                        "{}",
+                        style::success("The manager started and confirmed its IPC endpoint.")
+                    ),
+                    Err(error) => {
+                        println!("{}: {}", style::error(error.1), style::primary(error.2))
+                    }
+                }
+                let _ = wait_for_menu()?;
+            }
+            (false, "2") | (true, "5") => return Ok(()),
+            (true, "1") => {
+                let paused = status
+                    .status
+                    .as_ref()
+                    .and_then(|value| value.pointer("/manager/paused"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+                if !paused
+                    && status
+                        .status
+                        .as_ref()
+                        .and_then(|value| value.get("servers"))
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|servers| {
+                            servers.iter().any(|server| {
+                                server
+                                    .pointer("/connection/state")
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some("connected")
+                            })
+                        })
+                {
+                    println!(
+                        "{}",
+                        style::warning(
+                            "Pausing closes managed SSH transports and may interrupt terminals sharing them."
+                        )
+                    );
+                    print!("{} ", style::primary("Pause all connections? [y/N]:"));
+                    io::stdout().flush()?;
+                    if !input::read_line()
+                        .is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
+                    {
+                        continue;
+                    }
+                }
+                manager_action(root, if paused { "resume" } else { "pause" }, None, false)?;
+            }
+            (true, "2") => {}
+            (true, "3") => recent_events_menu(root)?,
+            (true, "4") => {
+                println!(
+                    "{}",
+                    style::warning(
+                        "Stopping closes all manager-owned SSH connections and may disconnect attached terminals."
+                    )
+                );
+                print!("{} ", style::primary("Stop the connection manager? [y/N]:"));
+                io::stdout().flush()?;
+                if input::read_line().is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
+                {
+                    match manager::stop(root) {
+                        Ok(_) => println!(
+                            "{}",
+                            style::success(
+                                "Manager stopped and released its IPC endpoint. Managed transports are closed."
+                            )
+                        ),
+                        Err(error) => {
+                            println!("{}: {}", style::error(error.1), style::primary(error.2))
+                        }
+                    }
+                    let _ = wait_for_menu()?;
+                }
+            }
+            _ => println!("{}", style::warning("Choose one of the displayed options.")),
+        }
+    }
+}
+
+fn manager_action(
+    root: &Path,
+    operation: &str,
+    server_id: Option<&str>,
+    return_to_server: bool,
+) -> Result<()> {
+    match manager::client_command(root, operation, server_id) {
+        Ok(value) => println!(
+            "{}",
+            style::success(&format!(
+                "Manager state: {}",
+                value
+                    .pointer("/manager/paused")
+                    .and_then(serde_json::Value::as_bool)
+                    .map_or_else(
+                        || value
+                            .pointer("/connection/state")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("request accepted")
+                            .to_owned(),
+                        |paused| if paused {
+                            "paused".into()
+                        } else {
+                            "running".into()
+                        }
+                    )
+            ))
+        ),
+        Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+    }
+    if return_to_server {
+        let _ = wait_for_server()?;
+    } else {
+        let _ = wait_for_menu()?;
+    }
+    Ok(())
+}
+
+fn recent_events_menu(root: &Path) -> Result<()> {
+    println!("\n{}", style::brand("RECENT CONNECTION EVENTS"));
+    match manager::recent_events(root) {
+        Ok(value) => {
+            let events = value
+                .get("events")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if events.is_empty() {
+                println!(
+                    "{}",
+                    style::secondary("No events recorded during this manager session.")
+                );
+            }
+            for event in events {
+                let timestamp = event
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("time unavailable");
+                let level = event
+                    .get("level")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("INFO");
+                let message = event
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Event details unavailable");
+                println!(
+                    "{}  {}  {}",
+                    style::secondary(timestamp),
+                    if level == "WARN" {
+                        style::warning(level)
+                    } else {
+                        style::secondary(level)
+                    },
+                    style::primary(&safe(message))
+                );
+            }
+        }
+        Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+    }
+    let _ = wait_for_menu()?;
+    Ok(())
 }
 
 fn status_label(profile: &config::Profile) -> String {
@@ -754,6 +1167,14 @@ fn open_profile_terminal(
     profile.authentication.validate_selected_identity()?;
     #[cfg(unix)]
     if let Some(reuse) = manager::reusable_connection_if_available(root, profile)? {
+        println!(
+            "\n{}\n{}\n{}",
+            style::brand("Opening SSH terminal..."),
+            style::success("Connection: Existing managed SSH connection"),
+            style::secondary(
+                "Type exit and press Enter to close the shell. Ctrl+D exits at the shell prompt."
+            )
+        );
         return connection::open_ssh_session_reusing(
             &profile.details(),
             &reuse.control_path,
@@ -762,6 +1183,11 @@ fn open_profile_terminal(
         )
         .map_err(Into::into);
     }
+    println!(
+        "\n{}\n{}",
+        style::brand("Opening SSH terminal..."),
+        style::secondary("Connection: Independent direct SSH authentication")
+    );
     if profile.verification.host_key_fingerprint.is_some() {
         connection::open_registered_ssh_session_with_identity(
             &profile.details(),
@@ -779,21 +1205,285 @@ fn open_profile_terminal(
     }
 }
 
+fn server_connection_settings(root: &Path, profile: &config::Profile) -> Result<()> {
+    loop {
+        let Some(current) = selected_profile(root, profile.id)? else {
+            return Ok(());
+        };
+        println!(
+            "\n{}\n\nServer: {}\n\n[1] Automatic connection: {}\n    Connect automatically when the manager starts.\n[2] Automatic reconnection: {}\n    Restore an intended connection after an unexpected interruption.\n[3] Keepalive interval: {} seconds\n    Encrypted SSH liveness interval (15–300 seconds).\n[4] Back",
+            style::brand("OPX CONNECT — CONNECTION SETTINGS"),
+            style::primary(&safe(&current.name)),
+            if current.connection.auto_connect {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            if current.connection.auto_reconnect {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            current.connection.keepalive_seconds
+        );
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        match input::read_line().as_deref().map(str::trim) {
+            Some("1") => {
+                let mut replacement = current.clone();
+                replacement.connection.auto_connect = !current.connection.auto_connect;
+                config::replace_profile(root, &current, replacement)?;
+                notify_registry_reload(root);
+                println!(
+                    "{}",
+                    style::success(if current.connection.auto_connect {
+                        "Automatic connection disabled; any active connection remains open."
+                    } else if manager_snapshot(root).status.is_some() {
+                        "Automatic connection enabled; the running manager will connect this server and the preference applies after future manager starts."
+                    } else {
+                        "Automatic connection enabled for future manager starts."
+                    })
+                );
+            }
+            Some("2") => {
+                let mut replacement = current.clone();
+                replacement.connection.auto_reconnect = !current.connection.auto_reconnect;
+                config::replace_profile(root, &current, replacement)?;
+                notify_registry_reload(root);
+                println!(
+                    "{}",
+                    style::success(if current.connection.auto_reconnect {
+                        "Automatic reconnection disabled."
+                    } else {
+                        "Automatic reconnection enabled."
+                    })
+                );
+            }
+            Some("3") => {
+                let active = manager_server(manager_snapshot(root).status.as_ref(), current.id)
+                    .and_then(|server| server.pointer("/connection/state"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("connected");
+                if active {
+                    println!(
+                        "{}",
+                        style::warning(
+                            "Changing keepalive settings replaces the active managed SSH transport."
+                        )
+                    );
+                    print!("{} ", style::primary("Continue? [y/N]:"));
+                    io::stdout().flush()?;
+                    if !input::read_line()
+                        .is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
+                    {
+                        continue;
+                    }
+                }
+                print!(
+                    "Keepalive seconds [{}]: ",
+                    current.connection.keepalive_seconds
+                );
+                io::stdout().flush()?;
+                let Some(value) = input::read_line() else {
+                    continue;
+                };
+                if value.trim().is_empty() {
+                    continue;
+                }
+                match value
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|seconds| (15..=300).contains(seconds))
+                {
+                    Some(seconds) => {
+                        let mut replacement = current.clone();
+                        replacement.connection.keepalive_seconds = seconds;
+                        config::replace_profile(root, &current, replacement)?;
+                        notify_registry_reload(root);
+                        println!("{}", style::success("Keepalive preference saved."));
+                    }
+                    None => println!(
+                        "{}",
+                        style::warning("Enter a value from 15 to 300 seconds.")
+                    ),
+                }
+            }
+            Some("4") | None => return Ok(()),
+            _ => println!("{}", style::warning("Choose 1, 2, 3 or 4.")),
+        }
+    }
+}
+
+fn notify_registry_reload(root: &Path) {
+    if manager_snapshot(root).status.is_some() {
+        if let Err(error) = manager::client_command(root, "reload", None) {
+            println!(
+                "{}: {}",
+                style::warning("Preference saved, but manager reload notification failed"),
+                style::primary(error.2)
+            );
+        }
+    } else {
+        println!(
+            "{}",
+            style::secondary("Preference saved. The manager will read it when next started.")
+        );
+    }
+}
+
+fn connect_server(root: &Path, profile: &config::Profile) -> Result<()> {
+    if manager_snapshot(root).status.is_none() {
+        println!(
+            "{}",
+            style::warning(
+                "The connection manager is unavailable. Start it from Connection manager before requesting a persistent connection."
+            )
+        );
+        return Ok(());
+    }
+    println!(
+        "\n{}\n{}",
+        style::brand(&format!("CONNECTING TO {}", safe(&profile.name))),
+        style::secondary(
+            "Connection request submitted; waiting for the manager's authenticated result."
+        )
+    );
+    match manager::client_command(root, "connect", Some(&profile.id.to_string())) {
+        Ok(value) => {
+            let state = value
+                .pointer("/connection/state")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            println!("{}", state_label(state));
+            if state == "connected" {
+                println!(
+                    "{}",
+                    style::success("Persistent authenticated connection established.")
+                );
+            } else {
+                println!(
+                    "{}",
+                    style::warning(
+                        "The manager accepted the request but has not established a connection. It will continue according to its retry policy."
+                    )
+                );
+            }
+        }
+        Err(error) => println!("{}: {}", style::error(error.1), style::primary(error.2)),
+    }
+    let _ = wait_for_server()?;
+    Ok(())
+}
+
+fn test_connection_menu(root: &Path, profile: &config::Profile) -> Result<()> {
+    let reusable = manager::reusable_connection_if_available(root, profile)
+        .ok()
+        .flatten()
+        .is_some();
+    if reusable {
+        println!(
+            "\n{}\n\n{}\n{}\n{}",
+            style::brand("TEST CONNECTION"),
+            style::option("[1] Test existing managed connection"),
+            style::option("[2] Verify SSH authentication independently"),
+            style::option("[3] Back")
+        );
+        print!("{} ", style::primary("Select an option:"));
+        io::stdout().flush()?;
+        match input::read_line().as_deref().map(str::trim) {
+            Some("1") => run_profile_action(root, profile, false)?,
+            Some("2") => run_profile_action(root, profile, true)?,
+            _ => return Ok(()),
+        }
+    } else {
+        run_profile_action(root, profile, true)?;
+    }
+    let _ = wait_for_server()?;
+    Ok(())
+}
+
+fn run_profile_action(root: &Path, profile: &config::Profile, fresh: bool) -> Result<()> {
+    match cli::run_profile_test_mode(root, &profile.id.to_string(), true, true, true, fresh) {
+        Ok(_) => Ok(()),
+        Err(error) if error.1 == "OPERATION_CANCELLED" => {
+            println!(
+                "{}",
+                style::secondary("Operation cancelled; saved verification is unchanged.")
+            );
+            Ok(())
+        }
+        Err(error) => {
+            println!("{}: {}", style::error(error.1), style::primary(error.2));
+            Ok(())
+        }
+    }
+}
+
 fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
     loop {
         let Some(profile) = selected_profile(root, id)? else {
             return Ok(());
         };
         display_info(&profile);
+        let runtime = manager_snapshot(root);
+        let state = manager_server(runtime.status.as_ref(), profile.id)
+            .and_then(|server| server.pointer("/connection/state"))
+            .and_then(serde_json::Value::as_str);
         println!(
-            "\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{} {}\n{} {}\n",
+            style::primary("Managed connection:"),
+            state.map(state_label).unwrap_or_else(|| {
+                if runtime.status.is_some() {
+                    style::secondary("Disconnected")
+                } else {
+                    style::secondary(runtime.unavailable_label)
+                }
+                .to_string()
+            }),
+            style::primary("Automatic connection:"),
+            if profile.connection.auto_connect {
+                "Enabled"
+            } else {
+                "Disabled"
+            }
+        );
+        if state == Some("authentication_required") {
+            println!(
+                "{}\n{}",
+                style::warning(
+                    "Authentication required: unlock the selected key through your SSH agent or resolve access in SSH access settings."
+                ),
+                style::secondary("The manager never prompts for passwords or passphrases.")
+            );
+        } else if state == Some("security_blocked") {
+            println!(
+                "{}\n{}",
+                style::error(
+                    "SECURITY WARNING: SSH server identity verification blocked this connection."
+                ),
+                style::secondary(
+                    "Verify the host identity through the existing SSH access workflow; no bypass is available."
+                )
+            );
+        }
+        let connection_action = match state {
+            Some("connected") => "Disconnect",
+            Some("connecting" | "reconnecting" | "disconnecting") => "Cancel connection",
+            Some("security_blocked") => "Review server identity",
+            _ => "Connect",
+        };
+        println!(
+            "\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             style::option("[1] Open SSH terminal"),
-            style::option("[2] Test connection"),
-            style::option("[3] Refresh server information"),
-            style::option("[4] Edit server details"),
-            style::option("[5] Manage SSH access"),
-            style::option("[6] Remove server"),
-            style::option("[7] Back to dashboard")
+            style::option(&format!("[2] {connection_action}")),
+            style::option("[3] Test connection"),
+            style::option("[4] Refresh server information"),
+            style::option("[5] Connection settings"),
+            style::option("[6] Edit server details"),
+            style::option("[7] Manage SSH access"),
+            style::option("[8] Remove server"),
+            style::option("[9] Back to dashboard")
         );
         print!("{} ", style::primary("Select an option:"));
         io::stdout().flush()?;
@@ -830,32 +1520,37 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                 }
                 let _ = wait_for_server()?;
             }
-            "2" | "3" => {
-                profile.authentication.validate_selected_identity()?;
-                match cli::run_profile_test_mode(
-                    root,
-                    &profile.id.to_string(),
-                    true,
-                    true,
-                    true,
-                    false,
-                ) {
-                    Ok(_) => {}
-                    Err(error) if error.1 == "OPERATION_CANCELLED" => println!(
+            "2" => {
+                if state == Some("connected") {
+                    println!(
                         "{}",
-                        style::secondary(
-                            "Connection test cancelled; the saved verification result is unchanged."
+                        style::warning(if profile.connection.auto_connect {
+                            "Disconnecting stops this managed connection for the current manager session. Automatic connection remains enabled and applies again when the manager restarts."
+                        } else {
+                            "Disconnecting stops this managed connection for the current manager session. The saved manual-connection preference is unchanged."
+                        })
+                    );
+                    manager_action(root, "disconnect", Some(&profile.id.to_string()), true)?;
+                } else if state == Some("security_blocked") {
+                    println!(
+                        "{}",
+                        style::error(
+                            "No reconnect was requested. Verify the server identity independently before connecting again."
                         )
-                    ),
-                    Err(error) => eprintln!(
-                        "{}: {}",
-                        style::stderr_error(error.1),
-                        style::stderr_primary(error.2)
-                    ),
+                    );
+                    ssh_access_menu(root, id)?;
+                } else {
+                    connect_server(root, &profile)?;
                 }
+            }
+            "3" => test_connection_menu(root, &profile)?,
+            "4" => {
+                profile.authentication.validate_selected_identity()?;
+                run_profile_action(root, &profile, false)?;
                 let _ = wait_for_server()?;
             }
-            "4" => {
+            "5" => server_connection_settings(root, &profile)?,
+            "6" => {
                 if let Err(error) = edit_profile(root, profile) {
                     eprintln!(
                         "{}: {}",
@@ -865,8 +1560,8 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                     let _ = wait_for_menu()?;
                 }
             }
-            "5" => ssh_access_menu(root, id)?,
-            "6" => {
+            "7" => ssh_access_menu(root, id)?,
+            "8" => {
                 if confirm_remove(&profile.name) {
                     if let Err(error) = config::remove_profile(root, &profile) {
                         eprintln!(
@@ -877,13 +1572,14 @@ fn server_screen(root: &Path, id: uuid::Uuid) -> Result<()> {
                         let _ = wait_for_server()?;
                     } else {
                         println!("{}", style::success("Server profile removed."));
+                        notify_registry_reload(root);
                         let _ = wait_for_menu()?;
                         return Ok(());
                     }
                 }
             }
-            "7" => return Ok(()),
-            _ => println!("{}", style::warning("Choose an option from 1 to 7.")),
+            "9" => return Ok(()),
+            _ => println!("{}", style::warning("Choose an option from 1 to 9.")),
         }
     }
 }
@@ -966,6 +1662,7 @@ pub fn menu(root: &Path) -> Result<()> {
             io::stdout().flush()?;
             match input::read_line().as_deref().map(str::trim) {
                 Some("1") => {
+                    let previous = config::load(root)?.1;
                     if let Err(error) = setup::run(root, false) {
                         eprintln!(
                             "{}: {}",
@@ -973,6 +1670,8 @@ pub fn menu(root: &Path) -> Result<()> {
                             style::stderr_primary(error.2)
                         );
                         let _ = wait_for_menu()?;
+                    } else {
+                        offer_auto_connect_for_new_profiles(root, &previous)?;
                     }
                 }
                 Some("2") | None => return Ok(()),

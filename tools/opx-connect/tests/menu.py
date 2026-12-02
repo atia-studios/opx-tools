@@ -159,12 +159,58 @@ with tempfile.TemporaryDirectory() as home:
     }
     with open(registry, "w", encoding="utf-8") as file:
         json.dump({"schema_version": 1, "servers": [profile]}, file)
-    session(home, [(select_prompt, b"5\n")], [b"YOUR SERVERS (", b"Lab", b"Not tested", b"[2] Add another server"])
+    session(home, [(select_prompt, b"7\n")], [b"YOUR SERVERS (", b"Lab", b"Stopped", b"[2] Add another server"])
+    controls = session(
+        home,
+        [
+            (select_prompt, b"1\n"),
+            (select_prompt, b"5\n"),
+            (select_prompt, b"1\n"),
+            (select_prompt, b"1\n"),
+            (select_prompt, b"4\n"),
+            (select_prompt, b"9\n"),
+            (select_prompt, b"3\n"),
+            (select_prompt, b"2\n"),
+            (select_prompt, b"7\n"),
+        ],
+        [b"CONNECTION SETTINGS", b"Stopped", b"Start background manager", b"Preference saved"],
+    )
+    assert b"Automatic connection: Disabled" in controls
+    assert json.load(open(registry, encoding="utf-8"))["servers"][0]["connection"]["auto_connect"] is False
+    started = session(
+        home,
+        [
+            (select_prompt, b"3\n"),
+            (select_prompt, b"1\n"),
+            (b"Press Enter to return to the main menu...", b"\n"),
+            (select_prompt, b"1\n"),
+            (b"Press Enter to return to the main menu...", b"\n"),
+            (select_prompt, b"1\n"),
+            (b"Press Enter to return to the main menu...", b"\n"),
+            (select_prompt, b"3\n"),
+            (b"Press Enter to return to the main menu...", b"\n"),
+            (select_prompt, b"5\n"),
+            (select_prompt, b"7\n"),
+        ],
+        [b"Start background manager", b"manager started and confirmed", b"Manager status: Running", b"paused", b"Manager state: running", b"RECENT CONNECTION EVENTS", b"Connection manager started"],
+    )
+    stopped = session(
+        home,
+        [
+            (select_prompt, b"3\n"),
+            (select_prompt, b"4\n"),
+            (b"Stop the connection manager? [y/N]:", b"y\n"),
+            (b"Press Enter to return to the main menu...", b"\n"),
+            (select_prompt, b"2\n"),
+            (select_prompt, b"7\n"),
+        ],
+        [b"Manager stopped and released its IPC endpoint", b"Manager status: Stopped"],
+    )
     edit_output = session(
         home,
         [
             (select_prompt, b"1\n"),
-            (select_prompt, b"4\n"),
+            (select_prompt, b"6\n"),
             (select_prompt, b"1\n"),
             (b"Server name [Lab]:", b"Renamed Lab\n"),
             (b"Press Enter to return to edit server...", b"\n"),
@@ -173,6 +219,8 @@ with tempfile.TemporaryDirectory() as home:
             (select_prompt, b"5\n"),
             (select_prompt, b"7\n"),
             (select_prompt, b"5\n"),
+            (select_prompt, b"9\n"),
+            (select_prompt, b"7\n"),
         ],
         [
             b"EDIT SERVER",
@@ -197,7 +245,7 @@ with tempfile.TemporaryDirectory() as home:
         home,
         [
             (select_prompt, b"1\n"),
-            (select_prompt, b"4\n"),
+            (select_prompt, b"6\n"),
             (select_prompt, b"2\n"),
             (b"IP address or hostname [example.invalid]:", b"127.0.0.1\n"),
             (b"Select an option:", b"2\n"),
@@ -205,6 +253,8 @@ with tempfile.TemporaryDirectory() as home:
             (select_prompt, b"5\n"),
             (select_prompt, b"7\n"),
             (select_prompt, b"5\n"),
+            (select_prompt, b"9\n"),
+            (select_prompt, b"7\n"),
         ],
         [b"The server refused the connection.", b"Cancel and keep the existing profile"],
         timeout=25,
@@ -216,17 +266,17 @@ with tempfile.TemporaryDirectory() as home:
     assert saved_profile["id"] == profile["id"]
     session(
         home,
-        [(select_prompt, b"1\n"), (select_prompt, b"7\n"), (select_prompt, b"5\n")],
-        [b"Open SSH terminal", b"Last retrieved unavailable", b"Authentication:", b"[7] Back to dashboard"],
+        [(select_prompt, b"1\n"), (select_prompt, b"9\n"), (select_prompt, b"7\n")],
+        [b"Open SSH terminal", b"Last retrieved unavailable", b"Authentication:", b"[9] Back to dashboard"],
     )
     session(
         home,
-        [(select_prompt, b"1\n"), (select_prompt, b"6\n"), (b"Confirm removal? [y/N]:", b"\n"), (select_prompt, b"7\n"), (select_prompt, b"5\n")],
+        [(select_prompt, b"1\n"), (select_prompt, b"8\n"), (b"Confirm removal? [y/N]:", b"\n"), (select_prompt, b"9\n"), (select_prompt, b"7\n")],
         [b"This removes only the local profile", b"YOUR SERVERS (1)"],
     )
     session(
         home,
-        [(select_prompt, b"1\n"), (select_prompt, b"6\n"), (b"Confirm removal? [y/N]:", b"y\n"), (b"Press Enter to return to the main menu...", b"\n"), (select_prompt, b"2\n")],
+        [(select_prompt, b"1\n"), (select_prompt, b"8\n"), (b"Confirm removal? [y/N]:", b"y\n"), (b"Press Enter to return to the main menu...", b"\n"), (select_prompt, b"2\n")],
         [b"Server profile removed.", b"Welcome to OPX Connect!"],
     )
     with open(registry, encoding="utf-8") as file:
@@ -429,6 +479,7 @@ esac
             (b"Enter your SSH port [22]:", f"{port}\n".encode()),
             (b"Trust this server? [y/N]:", b"y\n"),
             (b"Press Enter to continue to your dashboard...", b"\n"),
+            (select_prompt, b"2\n"),
             (select_prompt, b"1\n"),
             (select_prompt, b"1\n"),
             (b"MOCK SSH READY", b"\x01" + typing),
@@ -439,10 +490,10 @@ esac
             (select_prompt, b"1\n"),
             (b"MOCK SSH READY", b"\x01" + typing),
             (b"Press Enter to return to server management...", b"\n"),
-            (select_prompt, b"6\n"),
+            (select_prompt, b"8\n"),
             (b"Confirm removal? [y/N]:", b"n\n"),
+            (select_prompt, b"9\n"),
             (select_prompt, b"7\n"),
-            (select_prompt, b"5\n"),
         ],
         [
             b"Server profile saved successfully",
@@ -478,7 +529,7 @@ esac
     assert len(saved) == 1 and saved[0]["name"] == "Acceptance Lab"
     assert saved[0]["server_info"]["memory_total_bytes"] == 8_589_934_592
     saved_id = saved[0]["id"]
-    restarted = session(home, [(select_prompt, b"5\n")], [b"YOUR SERVERS (1)", b"Acceptance Lab"])
+    restarted = session(home, [(select_prompt, b"7\n")], [b"YOUR SERVERS (1)", b"Acceptance Lab"])
     assert b"Welcome to OPX Connect!" not in restarted
     assert json.load(open(registry, encoding="utf-8"))["servers"][0]["id"] == saved_id
 
