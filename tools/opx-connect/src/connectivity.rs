@@ -10,7 +10,6 @@ use std::{
 
 pub const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SSH_TIMEOUT: Duration = Duration::from_secs(10);
-pub const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 pub const INFO_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 static DNS_RESOLUTION_PENDING: AtomicBool = AtomicBool::new(false);

@@ -3,6 +3,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-server iproute2 \
+    && rm -f /etc/ssh/ssh_host_* \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/bash opx-test \
     && install -d -o opx-test -g opx-test -m 0700 /home/opx-test/.ssh \

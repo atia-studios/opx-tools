@@ -79,6 +79,12 @@ For a prebuilt release omit Cargo and use an authenticated expected digest inste
 
 The previous acceptance reports do not substitute for a new real-server test. Do not contact unrelated infrastructure or alter production SSH configuration for automated testing. See [verification](verification.md) for platform and integration evidence. Uninstallation preserves the config directory and approved OpenSSH `known_hosts` entries.
 
+## Phase 1.5.2 internal connection-reuse milestone
+
+The Unix background manager now supervises pinned OpenSSH control masters. On verified macOS ARM64 and native Linux ARM64 test environments, registered-server `test`, `refresh`, and interactive `ssh` can reuse a profile- and generation-bound managed transport. Reuse-only OpenSSH invocations fail locally if the master disappears; they do not silently open a direct SSH transport. `test SERVER_ID --fresh` always establishes independent authentication. A readiness session occupies one remote SSH session channel; the server must permit sufficient concurrent session channels for the manager and foreground operations.
+
+This remains an internal technical milestone, not a complete Phase 1.5 release or personal-acceptance build. The manager has no LaunchAgent, user systemd unit, Windows scheduled task, automatic login startup, manager installer integration, or dashboard live-state integration. `daemon enable`/`disable` reports `STARTUP_INTEGRATION_UNAVAILABLE`; start is explicit. Windows background manager support, sleep/wake behavior and full platform lifecycle verification remain unavailable or unverified. See [verification](verification.md) for actual test evidence and limits. Docker is only disposable development infrastructure; do not use these test profiles or keys for personal servers.
+
 ## Phase 1.4 SSH access acceptance
 
 Run `opx-connect`, select **Setup**, and provide an endpoint you own or are authorized to test. Existing SSH access continues without forcing key creation. If authentication is rejected, select an existing local/agent identity or generate an Ed25519 identity. For a protected key, `ssh-keygen` owns the passphrase prompt; for an unencrypted key, OPX requires a separate explicit confirmation. Verify any new server fingerprint using your provider console or another trusted source before approving it.

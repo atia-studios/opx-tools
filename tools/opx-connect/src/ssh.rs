@@ -1,5 +1,5 @@
 use crate::{
-    connectivity::{AUTH_TIMEOUT, ConnectionError, INFO_TIMEOUT, SSH_TIMEOUT, ServerDetails},
+    connectivity::{ConnectionError, INFO_TIMEOUT, SSH_TIMEOUT, ServerDetails},
     server_info,
 };
 use std::{
@@ -1399,45 +1399,6 @@ pub fn retrieve_info_reusing(
     })
 }
 
-pub fn authenticate(details: &ServerDetails, trust: &TrustStore) -> Result<(), ConnectionError> {
-    authenticate_with_identity(details, trust, None)
-}
-
-pub fn authenticate_with_identity(
-    details: &ServerDetails,
-    trust: &TrustStore,
-    identity_file: Option<&Path>,
-) -> Result<(), ConnectionError> {
-    validate_identity_file(identity_file)?;
-    let output = run_bounded(
-        "ssh",
-        &ssh_args(
-            details,
-            trust,
-            "printf 'OPX_CONNECT_OK\\n'",
-            identity_file,
-            false,
-        ),
-        AUTH_TIMEOUT,
-    )
-    .map_err(|error| {
-        if error.code == "SSH_OPERATION_TIMEOUT" {
-            failed(
-                "AUTHENTICATION_TIMEOUT",
-                "SSH authentication timed out and the process was terminated.",
-                20,
-            )
-        } else {
-            error
-        }
-    })?;
-    if output.status.success() && output.stdout == b"OPX_CONNECT_OK\n" {
-        Ok(())
-    } else {
-        Err(classify_ssh_error(&output, "authentication"))
-    }
-}
-
 const AUTHORIZE_KEY_COMMAND: &str = r#"umask 077
 alg=${key%% *}
 blob=${key#* }
@@ -1537,48 +1498,6 @@ pub fn authorize_public_key_with_password(
             "OpenSSH could not authorize the selected key. Password authentication may be disabled, the password may be incorrect, or the remote account may not permit key installation.",
             30,
         ))
-    }
-}
-
-pub fn verify_remote_command(
-    details: &ServerDetails,
-    trust: &TrustStore,
-) -> Result<(), ConnectionError> {
-    verify_remote_command_with_identity(details, trust, None)
-}
-
-pub fn verify_remote_command_with_identity(
-    details: &ServerDetails,
-    trust: &TrustStore,
-    identity_file: Option<&Path>,
-) -> Result<(), ConnectionError> {
-    validate_identity_file(identity_file)?;
-    let output = run_bounded(
-        "ssh",
-        &ssh_args(
-            details,
-            trust,
-            "printf 'OPX_REMOTE_COMMAND_OK\\n'",
-            identity_file,
-            false,
-        ),
-        INFO_TIMEOUT,
-    )
-    .map_err(|error| {
-        if error.code == "SSH_OPERATION_TIMEOUT" {
-            failed(
-                "REMOTE_COMMAND_FAILED",
-                "The remote verification command timed out and the SSH process was terminated.",
-                22,
-            )
-        } else {
-            error
-        }
-    })?;
-    if output.status.success() && output.stdout == b"OPX_REMOTE_COMMAND_OK\n" {
-        Ok(())
-    } else {
-        Err(classify_ssh_error(&output, "command"))
     }
 }
 

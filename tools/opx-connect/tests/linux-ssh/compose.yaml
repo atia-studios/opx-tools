@@ -12,6 +12,17 @@ services:
       - opx_test_password
     init: true
     restart: "no"
+  sshd-second:
+    build:
+      context: .
+    ports:
+      - "127.0.0.1:2223:22"
+    environment:
+      OPX_TEST_PASSWORD_AUTH: ${OPX_TEST_PASSWORD_AUTH:-yes}
+    secrets:
+      - opx_test_password
+    init: true
+    restart: "no"
 
 secrets:
   opx_test_password:

@@ -53,6 +53,27 @@ case "$command_name" in
     start)
         start_env
         ;;
+    start-two)
+        ensure_password
+        require_engine
+        compose up --build --detach sshd sshd-second
+        for service in sshd sshd-second; do
+            attempt=0
+            while [ "$attempt" -lt 40 ]; do
+                if compose exec --no-TTY "$service" sh -c "ss -lnt | grep -q ':22 '" >/dev/null 2>&1; then
+                    break
+                fi
+                attempt=$((attempt + 1))
+                sleep 0.5
+            done
+            if [ "$attempt" -ge 40 ]; then
+                echo "The $service test container did not become ready; inspect logs with '$0 logs'." >&2
+                exit 1
+            fi
+        done
+        echo "Disposable Ubuntu SSH servers are ready at 127.0.0.1:2222 and 127.0.0.1:2223."
+        echo "Verify each independent host identity with '$0 fingerprint' and '$0 fingerprint-second'."
+        ;;
     start-password-disabled)
         ensure_password
         require_engine
@@ -74,6 +95,11 @@ case "$command_name" in
         ensure_password
         require_engine
         compose exec --no-TTY sshd ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+        ;;
+    fingerprint-second)
+        ensure_password
+        require_engine
+        compose exec --no-TTY sshd-second ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
         ;;
     status)
         ensure_password
@@ -97,7 +123,7 @@ case "$command_name" in
         ;;
     help|--help|-h)
         cat <<EOF
-Usage: $0 {start|start-password-disabled|restore-password-auth|credentials|fingerprint|status|logs|stop|reset}
+Usage: $0 {start|start-two|start-password-disabled|restore-password-auth|credentials|fingerprint|fingerprint-second|status|logs|stop|reset}
 
 All Docker resources are scoped to this Compose project. The SSH port is bound
 only to localhost. 'reset' destroys the disposable container and rotates its

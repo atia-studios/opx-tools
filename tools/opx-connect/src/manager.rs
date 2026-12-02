@@ -83,6 +83,7 @@ struct RuntimeEntry {
     started: Option<String>,
     connected_at: Option<Instant>,
     generation: u64,
+    control_epoch: u64,
     connecting: bool,
     cancel_attempt: Option<Arc<AtomicBool>>,
 }
@@ -91,6 +92,13 @@ struct AttemptEvent {
     id: Uuid,
     generation: u64,
     result: std::result::Result<ssh::ManagedSsh, ConnectionError>,
+}
+
+fn new_control_epoch() -> u64 {
+    let bytes = Uuid::new_v4().into_bytes();
+    u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
 }
 
 impl RuntimeEntry {
@@ -116,6 +124,7 @@ impl RuntimeEntry {
             started: None,
             connected_at: None,
             generation: 0,
+            control_epoch: new_control_epoch(),
             connecting: false,
             cancel_attempt: None,
         }
@@ -213,6 +222,19 @@ fn socket_path(root: &Path) -> Result<PathBuf> {
         ));
     }
     Ok(path)
+}
+
+fn managed_control_path(
+    runtime: &Path,
+    server_id: Uuid,
+    control_epoch: u64,
+    generation: u64,
+) -> PathBuf {
+    let compact = server_id.simple().to_string();
+    runtime.join(format!(
+        "s-{}-{control_epoch:016x}-{generation}.sock",
+        &compact[..16]
+    ))
 }
 
 #[cfg(unix)]
@@ -643,7 +665,7 @@ fn handle_request(
                 ));
             };
             Ok((
-                json!({"available":true,"server_id":id,"generation":entry.generation,"control_path":control_path,"trusted_hosts_path":managed.trusted_hosts_path()}),
+                json!({"available":true,"server_id":id,"generation":entry.generation,"control_epoch":entry.control_epoch,"control_path":control_path,"trusted_hosts_path":managed.trusted_hosts_path()}),
                 false,
             ))
         }
@@ -990,10 +1012,11 @@ fn tick(
         entry.cancel_attempt = Some(cancel.clone());
         let profile = entry.profile.clone();
         let generation = entry.generation;
+        let control_epoch = entry.control_epoch;
         let root = root.to_path_buf();
         let sender = sender.clone();
         workers.push(thread::spawn(move || {
-            let result = establish_connection(&root, &profile, generation, &cancel);
+            let result = establish_connection(&root, &profile, control_epoch, generation, &cancel);
             let _ = sender.send(AttemptEvent {
                 id,
                 generation,
@@ -1033,6 +1056,7 @@ fn retry_delay(failures: u32, continuous_failure: Duration, jitter_percent: i64)
 fn establish_connection(
     root: &Path,
     profile: &Profile,
+    control_epoch: u64,
     generation: u64,
     cancel: &AtomicBool,
 ) -> std::result::Result<ssh::ManagedSsh, ConnectionError> {
@@ -1059,8 +1083,7 @@ fn establish_connection(
             27,
         )
     })?;
-    let full_id = profile.id.simple().to_string();
-    let control_path = runtime.join(format!("s-{}-{generation}.sock", &full_id[..16]));
+    let control_path = managed_control_path(&runtime, profile.id, control_epoch, generation);
     if control_path.as_os_str().as_encoded_bytes().len() >= 100 {
         return Err(ConnectionError::new(
             "CONNECTION_REUSE_UNAVAILABLE",
@@ -1271,13 +1294,14 @@ pub fn reusable_connection(root: &Path, profile: &Profile) -> Result<Option<Reus
         if response["available"] != true
             || response["server_id"] != id
             || response["generation"].as_u64().is_none()
+            || response["control_epoch"].as_u64().is_none()
         {
             return Ok(None);
         }
         let generation = response["generation"].as_u64().unwrap();
+        let control_epoch = response["control_epoch"].as_u64().unwrap();
         let runtime = private_runtime_dir(root)?;
-        let compact = profile.id.simple().to_string();
-        let control_path = runtime.join(format!("s-{}-{generation}.sock", &compact[..16]));
+        let control_path = managed_control_path(&runtime, profile.id, control_epoch, generation);
         if response["control_path"].as_str() != Some(control_path.to_string_lossy().as_ref()) {
             return Ok(None);
         }
@@ -1419,6 +1443,35 @@ mod tests {
         .unwrap();
         assert_ne!(unsupported.protocol_version, PROTOCOL_VERSION);
         assert!(serde_json::from_slice::<Request>(&vec![b' '; MAX_MESSAGE + 1]).is_err());
+    }
+
+    #[test]
+    fn fresh_profile_entries_receive_distinct_control_socket_namespaces() {
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            name: "Namespace test".into(),
+            host: "127.0.0.1".into(),
+            port: 22,
+            username: "test".into(),
+            authentication: config::Auth::SshKey {
+                identity_file: None,
+                identity: None,
+            },
+            connection: Default::default(),
+            verification: Default::default(),
+            server_info: None,
+        };
+        let first = RuntimeEntry::new(profile.clone(), false);
+        let readded = RuntimeEntry::new(profile.clone(), false);
+        let restarted = RuntimeEntry::new(profile.clone(), false);
+        assert_ne!(first.control_epoch, readded.control_epoch);
+        assert_ne!(first.control_epoch, restarted.control_epoch);
+        assert_eq!(first.generation, readded.generation);
+        let runtime = Path::new("/private/runtime");
+        assert_ne!(
+            managed_control_path(runtime, profile.id, first.control_epoch, 1),
+            managed_control_path(runtime, profile.id, readded.control_epoch, 1)
+        );
     }
 
     #[test]

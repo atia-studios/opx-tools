@@ -348,45 +348,8 @@ fn verify_with_expected_host_key(
         )?;
         verify_identity(details, &keys, progressive, human, &mut approve_unknown)?
     };
-    let auth_name = "Authenticating with SSH";
-    let auth_started = terminal::begin_check(auth_name, progressive, human);
-    let authentication = if identity_file.is_some() {
-        ssh::authenticate_with_identity(details, &trust, identity_file)
-    } else {
-        ssh::authenticate(details, &trust)
-    };
-    let authenticated = authentication.is_ok();
-    let identity_verified = authenticated
-        || authentication
-            .as_ref()
-            .is_err_and(|error| error.code == "AUTHENTICATION_FAILED");
-    terminal::finish_authentication(
-        authenticated,
-        identity_verified,
-        auth_started,
-        progressive,
-        human,
-    );
-    if let Err(error) = authentication {
-        if human && error.code == "AUTHENTICATION_FAILED" {
-            terminal::authentication_failure();
-        }
-        return Err(error);
-    }
-    terminal::run_stage(
-        "Remote command execution verified",
-        || {
-            if identity_file.is_some() {
-                ssh::verify_remote_command_with_identity(details, &trust, identity_file)
-            } else {
-                ssh::verify_remote_command(details, &trust)
-            }
-        },
-        progressive,
-        human,
-    )?;
     let info = terminal::run_stage(
-        "Server information retrieved",
+        "SSH authentication and read-only server information retrieved",
         || {
             if identity_file.is_some() {
                 ssh::retrieve_info_with_identity(details, &trust, identity_file)
@@ -396,7 +359,16 @@ fn verify_with_expected_host_key(
         },
         progressive,
         human,
-    )?;
+    );
+    let info = match info {
+        Ok(info) => info,
+        Err(error) => {
+            if human && error.code == "AUTHENTICATION_FAILED" {
+                terminal::authentication_failure();
+            }
+            return Err(error);
+        }
+    };
 
     if human {
         terminal::display_verified(&details.name, &details.host, details.port, &host_key, &info);

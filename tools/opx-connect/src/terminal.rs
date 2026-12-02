@@ -71,51 +71,6 @@ pub fn finish_check(
     }
 }
 
-pub fn finish_authentication(
-    authenticated: bool,
-    identity_verified: bool,
-    started: Instant,
-    progressive: bool,
-    human: bool,
-) {
-    if progressive
-        && let Some(remaining) =
-            Duration::from_millis(MIN_CHECK_DISPLAY_MS).checked_sub(started.elapsed())
-    {
-        thread::sleep(remaining);
-    }
-    if !human {
-        return;
-    }
-    let carriage_return = if progressive { "\r" } else { "" };
-    if !identity_verified {
-        println!(
-            "{carriage_return}{} {}",
-            style::error("[FAIL]"),
-            style::primary("SSH host identity could not be verified")
-        );
-        return;
-    }
-    println!(
-        "{carriage_return}{} {}",
-        style::success("[PASS]"),
-        style::primary("Server identity verified")
-    );
-    println!(
-        "{} {}",
-        if authenticated {
-            style::success("[PASS]")
-        } else {
-            style::error("[FAIL]")
-        },
-        style::primary(if authenticated {
-            "SSH authentication successful"
-        } else {
-            "SSH authentication unsuccessful"
-        })
-    );
-}
-
 pub fn run_stage<T>(
     name: &str,
     operation: impl FnOnce() -> Result<T, ConnectionError>,

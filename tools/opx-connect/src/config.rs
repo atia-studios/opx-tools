@@ -24,7 +24,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Manager {
     pub auto_start: bool,
-    paused: bool,
+    pub paused: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -272,6 +272,40 @@ fn read<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
 pub fn load(root: &Path) -> Result<(Config, Registry)> {
     let dir = paths::config_dir(root)?;
     Ok((read(&dir, "connect.json")?, read(&dir, "servers.json")?))
+}
+
+pub fn set_manager_paused(root: &Path, paused: bool) -> Result<()> {
+    let dir = paths::config_dir(root)?;
+    let lock_path = dir.join("connect.lock");
+    let lock = match paths::create_private_file(&lock_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !paths::inspect(&lock_path, false)? {
+                return Err(Error::ACCESS);
+            }
+            OpenOptions::new().read(true).write(true).open(lock_path)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    FileExt::lock_exclusive(&lock).map_err(|_| {
+        Error(
+            3,
+            "CONFIG_LOCK_FAILED",
+            "Could not lock OPX Connect configuration.",
+            None,
+        )
+    })?;
+    let mut config: Config = read(&dir, "connect.json")?;
+    config.background_manager.paused = paused;
+    let mut temporary = paths::private_temp(&dir)?;
+    serde_json::to_writer_pretty(&mut temporary, &config)
+        .map_err(|_| Error(3, "CONFIG_WRITE", "Could not write manager settings.", None))?;
+    writeln!(temporary)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(dir.join("connect.json"))
+        .map_err(|error| Error::from(error.error))?;
+    Ok(())
 }
 
 impl Profile {

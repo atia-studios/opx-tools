@@ -1,6 +1,6 @@
 # Disposable Linux OpenSSH authorization fixture
 
-This fixture is for local OPX Connect integration testing only. It builds an Ubuntu 24.04 container with a genuine OpenSSH server and a non-root `opx-test` account. The SSH port is published only on `127.0.0.1:2222`; no host SSH directory, OPX registry, key, or production data is mounted. Host keys and the random test password exist only in the disposable container/local ignored `.state/` directory. Docker is a development-test prerequisite, never an OPX runtime dependency.
+This fixture is for local OPX Connect integration testing only. It builds one or two Ubuntu 24.04 containers with genuine OpenSSH servers and independent non-root `opx-test` accounts. The SSH ports are published only on `127.0.0.1:2222` and `127.0.0.1:2223`; no host SSH directory, OPX registry, key, or production data is mounted. Each container generates its own SSH host keys at runtime (they are removed from the build image), and each has its own `authorized_keys`; the disposable test password is in the ignored `.state/` directory. Docker is a development-test prerequisite, never an OPX runtime dependency.
 
 ## Start Docker Desktop on macOS
 
@@ -32,6 +32,39 @@ From this directory:
 The generated password is printed only when explicitly requested. Keep it inside the test session and do not paste it into tickets or logs. The server uses account `opx-test`, port `2222`, and a newly generated host key on each fresh container. Verify the SSH host fingerprint shown by OPX against the `fingerprint` command output through this independent local Docker control path before trusting it.
 
 The server enables password and public-key authentication by default, allows only `opx-test`, and disables forwarding. It does not mount or alter host SSH configuration. Ubuntu's stock OpenSSH penalty policy is left at its image default.
+
+For two independent servers, run `./environment.sh start-two`. This starts `sshd` on localhost port 2222 and `sshd-second` on 2223. Verify each identity independently with `./environment.sh fingerprint` and `./environment.sh fingerprint-second`; the ED25519 fingerprints must differ. Configure two profiles in a disposable OPX home with those exact host/port pairs and approve each fingerprint only after checking it through the Docker control plane. Keep the profiles' selected identities distinct if testing authorization isolation. To interrupt one service without changing its host identity, use `docker compose --project-directory . -f compose.yaml stop sshd-second` and restart it with `docker compose --project-directory . -f compose.yaml start sshd-second`. Each container's authorization file is separate.
+
+### Disposable host-key rotation
+
+Use only the disposable fixture. First record the target service's fingerprint, then back up its ED25519 host key entirely inside that container, replace it, restart only that service, and confirm the new fingerprint is different:
+
+```sh
+docker compose --project-directory . -f compose.yaml exec -T sshd sh -eu -c '
+  umask 077
+  mkdir -p /tmp/opx-original-host-key
+  cp -p /etc/ssh/ssh_host_ed25519_key /tmp/opx-original-host-key/key
+  cp -p /etc/ssh/ssh_host_ed25519_key.pub /tmp/opx-original-host-key/key.pub
+  ssh-keygen -q -t ed25519 -N "" -f /tmp/opx-rotated-host-key
+  install -o root -g root -m 0600 /tmp/opx-rotated-host-key /etc/ssh/ssh_host_ed25519_key
+  install -o root -g root -m 0644 /tmp/opx-rotated-host-key.pub /etc/ssh/ssh_host_ed25519_key.pub
+'
+docker compose --project-directory . -f compose.yaml restart sshd
+./environment.sh fingerprint
+```
+
+To restore the same fixture host identity, restore the private/public key pair from the in-container backup and restart the service:
+
+```sh
+docker compose --project-directory . -f compose.yaml exec -T sshd sh -eu -c '
+  install -o root -g root -m 0600 /tmp/opx-original-host-key/key /etc/ssh/ssh_host_ed25519_key
+  install -o root -g root -m 0644 /tmp/opx-original-host-key/key.pub /etc/ssh/ssh_host_ed25519_key.pub
+'
+docker compose --project-directory . -f compose.yaml restart sshd
+./environment.sh fingerprint
+```
+
+For `sshd-second`, substitute that service in the Compose commands and use `./environment.sh fingerprint-second`. Never update the saved OPX trust record automatically after rotation; the expected test result is a security block until the independently verified original key is restored or a user explicitly approves a verified replacement in a disposable registry. Do not print or copy the private host-key backup outside its container.
 
 ## Exercise OPX Connect without touching your normal profile or agent
 
@@ -97,4 +130,4 @@ The test run was manually PTY-driven; Compose does not automate OPX's interactiv
 
 ## Limitations
 
-The fixture does not automatically exercise network loss during the remote append, nonstandard `AuthorizedKeysFile`, OpenSSH 10 per-source penalties, or every interactive cancellation path. It runs Linux OpenSSH in an isolated Docker container, not a VM or public VPS. Docker is only test infrastructure, never an OPX runtime dependency.
+The two-service fixture supports independent transport interruption, authorization state and host-key rotation, but does not automatically exercise network loss during remote key append, nonstandard `AuthorizedKeysFile`, OpenSSH 10 per-source penalties, or every interactive cancellation path. It runs Linux OpenSSH in isolated Docker containers, not a VM or public VPS. Docker is only test infrastructure, never an OPX runtime dependency.

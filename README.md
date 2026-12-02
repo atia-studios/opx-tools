@@ -1,6 +1,6 @@
 # OPX tools
 
-Public-tool workspace, prepared locally for owner review. Its first tool, **OPX Connect 0.1.0**, provides installation/configuration, local diagnostics, a persistent server dashboard and guided native OpenSSH key-based access for the user's own Linux server. It does not start a daemon or integrate with OPX Storage. [Architecture and phase boundaries](docs/opx-connect/architecture.md).
+Public-tool workspace, prepared locally for owner review. Its first tool, **OPX Connect 0.1.0**, provides installation/configuration, local diagnostics, a server dashboard, guided native OpenSSH key-based access, and a technically verified Unix background manager with reusable SSH transports for test, refresh, and interactive terminals. This is an internal milestone, not a complete Phase 1.5 release or personal-acceptance build: automatic OS startup, Windows manager support, manager installer integration, and dashboard connection-state integration remain unimplemented. It does not integrate with OPX Storage. [Architecture and phase boundaries](docs/opx-connect/architecture.md).
 
 ## Try it
 
@@ -24,11 +24,11 @@ Run `opx-connect` for registry-derived onboarding/dashboard. Setup can discover 
 | Intended native targets | Local verification |
 |---|---|
 | macOS ARM64 / Intel x64 | ARM64 built, executed and installed in an isolated home on macOS 26.5.2; Intel not tested |
-| Linux GNU x64 / ARM64 | Neither compiled nor executed here. No Linux distribution personally tested |
+| Linux GNU x64 / ARM64 | ARM64 release built and application exercised in a disposable native Linux container against the localhost OpenSSH fixture; no Linux workstation/distribution installation tested. x64 not tested |
 | Windows MSVC x64 / ARM64 | x64 `cargo check` cross-target only (not linked); neither architecture executed or installed |
 
 The native build matrix requests macOS 15 ARM/Intel, Ubuntu 22.04 x64/ARM64 and Windows x64/ARM64 runners; it is not evidence of a successful CI run. Linux release baseline: target matching CPU, GNU/Linux with glibc 2.35 or newer and system runtime libraries (including libgcc); not tied to Ubuntu's package manager. Treat this as the build-image baseline, not a measured oldest supported glibc. Musl-only/Alpine systems need a different binary. Inspect the resulting ELF requirements before distribution. Native OpenSSH client, keyscan and keygen tools are required for connection verification; `ssh-add` and `ssh-copy-id` are optional. No WSL, Docker, root or administrator requirement. Personal evaluation on each actual OS remains distinct from CI.
 
 ## Layout and privacy
 
-`tools/opx-connect` contains the Rust CLI and isolated tests; `tools/opx-connect/tests/linux-ssh` contains an optional Docker-only, localhost-bound Ubuntu/OpenSSH integration fixture; `installers` contains per-user setup and removal scripts; `docs/opx-connect` contains contracts and acceptance instructions; `.github/workflows` verifies and packages without publishing. Docker is not an OPX runtime dependency. No accounts, telemetry, backend calls or persistent network listeners. SSH connections occur only when explicitly requested. The local registry stores server details and public identity references, never private keys, passwords or passphrases. [Security and release trust](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE).
+`tools/opx-connect` contains the Rust CLI and isolated tests; `tools/opx-connect/tests/linux-ssh` contains an optional Docker-only, localhost-bound Ubuntu/OpenSSH integration fixture; `installers` contains per-user setup and removal scripts; `docs/opx-connect` contains contracts and acceptance instructions; `.github/workflows` verifies and packages without publishing. Docker is not an OPX runtime dependency. No accounts, telemetry, backend calls or public network listeners. Managed SSH connection attempts occur only for a manual request or an explicitly auto-enabled profile. The local registry stores server details and public identity references, never private keys, passwords or passphrases. [Security and release trust](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE).
