@@ -1357,7 +1357,7 @@ pub fn capabilities() -> Value {
             "protocol": "sftp",
             "api_version": 1,
             "managed_reuse": false,
-            "operations": ["list", "stat", "read", "upload", "download", "mkdir"],
+            "operations": ["list", "stat", "read", "upload", "download", "mkdir", "delete", "rename"],
             "transfer_progress": false
         }
     })

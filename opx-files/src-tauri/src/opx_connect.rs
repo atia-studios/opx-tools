@@ -51,6 +51,7 @@ pub struct OpxInfo {
     pub version: Option<String>,
     pub file_api_available: bool,
     pub file_api_version: Option<u64>,
+    pub file_operations: Vec<String>,
     pub message: Option<String>,
 }
 
@@ -339,7 +340,7 @@ fn save_preferences(config_dir: &Path, preferences: &Preferences) -> Result<(), 
     })
 }
 
-fn supported_info(path: &Path) -> Result<(String, u64), OpxError> {
+fn supported_info(path: &Path) -> Result<(String, u64, Vec<String>), OpxError> {
     let resolved = path.canonicalize().map_err(|_| {
         OpxError::new(
             "OPX_CONNECT_UNAVAILABLE",
@@ -419,7 +420,12 @@ fn supported_info(path: &Path) -> Result<(String, u64), OpxError> {
             "OPX Connect must support SFTP file-access API version 1 with list, stat, read, upload, download and mkdir.",
         ));
     }
-    Ok((version, 1))
+    let supported_operations = operations
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    Ok((version, 1, supported_operations))
 }
 
 fn automatic_candidate_is_trusted(path: &Path) -> bool {
@@ -485,13 +491,14 @@ pub fn discover(config_dir: &Path) -> OpxInfo {
         if !previously_selected && !automatic_candidate_is_trusted(&path) {
             continue;
         }
-        if let Ok((version, api_version)) = supported_info(&path) {
+        if let Ok((version, api_version, file_operations)) = supported_info(&path) {
             return OpxInfo {
                 available: true,
                 path: Some(path.to_string_lossy().into_owned()),
                 version: Some(version),
                 file_api_available: true,
                 file_api_version: Some(api_version),
+                file_operations,
                 message: None,
             };
         }
@@ -502,6 +509,7 @@ pub fn discover(config_dir: &Path) -> OpxInfo {
         version: None,
         file_api_available: false,
         file_api_version: None,
+        file_operations: Vec::new(),
         message: Some(
             "Install OPX Connect or select your existing installation to continue.".into(),
         ),
@@ -509,7 +517,7 @@ pub fn discover(config_dir: &Path) -> OpxInfo {
 }
 
 pub fn validate_and_store(config_dir: &Path, path: PathBuf) -> Result<OpxInfo, OpxError> {
-    let (version, api_version) = supported_info(&path)?;
+    let (version, api_version, file_operations) = supported_info(&path)?;
     let path = path.canonicalize().map_err(|_| {
         OpxError::new(
             "OPX_CONNECT_INVALID",
@@ -526,6 +534,7 @@ pub fn validate_and_store(config_dir: &Path, path: PathBuf) -> Result<OpxInfo, O
         version: Some(version),
         file_api_available: true,
         file_api_version: Some(api_version),
+        file_operations,
         message: None,
     })
 }
@@ -590,7 +599,7 @@ mod tests {
         let script = r##"#!/bin/sh
 case "$1" in
   --version) printf 'opx-connect 0.1.0\n' ;;
-  capabilities) printf '%s\n' '{"schema_version":1,"command":"capabilities","ok":true,"data":{"file_access":{"available":true,"protocol":"sftp","api_version":1,"operations":["list","stat","read","upload","download","mkdir"],"managed_reuse":false,"transfer_progress":false}},"error":null}' ;;
+  capabilities) printf '%s\n' '{"schema_version":1,"command":"capabilities","ok":true,"data":{"file_access":{"available":true,"protocol":"sftp","api_version":1,"operations":["list","stat","read","upload","download","mkdir","delete","rename"],"managed_reuse":false,"transfer_progress":false}},"error":null}' ;;
   *) exit 64 ;;
 esac
 "##;
@@ -600,6 +609,8 @@ esac
         assert!(info.available);
         assert_eq!(info.version.as_deref(), Some("0.1.0"));
         assert_eq!(info.file_api_version, Some(1));
+        assert!(info.file_operations.contains(&"delete".to_owned()));
+        assert!(info.file_operations.contains(&"rename".to_owned()));
         assert_eq!(
             current_binary(&settings).unwrap(),
             executable.canonicalize().unwrap()

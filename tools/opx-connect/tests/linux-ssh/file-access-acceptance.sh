@@ -141,9 +141,12 @@ expect_error() {
 }
 
 CAPABILITIES=$(opx capabilities --json)
-python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]["file_access"]; assert d["available"] and d["protocol"] == "sftp" and d["api_version"] == 1 and d["managed_reuse"] is False and d["transfer_progress"] is False' <<< "$CAPABILITIES"
+python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]["file_access"]; assert d["available"] and d["protocol"] == "sftp" and d["api_version"] == 1 and d["managed_reuse"] is False and d["transfer_progress"] is False and {"delete","rename"}.issubset(d["operations"])' <<< "$CAPABILITIES"
 HOME_LIST=$(opx files list "$PROFILE_ID" . --json)
 python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["data"]["connection_mode"] == "direct" and d["data"]["path"].startswith("/")' <<< "$HOME_LIST"
+expect_error REMOTE_PATH_INVALID files delete "$PROFILE_ID" . --json
+expect_error REMOTE_PATH_INVALID files delete "$PROFILE_ID" / --json
+expect_error REMOTE_PATH_INVALID files rename "$PROFILE_ID" . "$REMOTE_DIR/home-renamed" --json
 
 # Keep a persistent manager transport active while all file data uses direct SFTP.
 opx daemon start --json >/dev/null
@@ -180,6 +183,22 @@ opx files download "$PROFILE_ID" "$REMOTE_TEXT" "$TEST_HOME/download symlink.txt
 cmp "$TEST_HOME/local file 雪.txt" "$TEST_HOME/download symlink.txt"
 [[ "$(cat "$TEST_HOME/symlink target.txt")" == 'symlink target must not be followed' ]]
 expect_error REMOTE_FILE_ALREADY_EXISTS files upload "$PROFILE_ID" "$TEST_HOME/local file 雪.txt" "$REMOTE_TEXT" --json
+
+MOVE_DIR="$REMOTE_DIR/move folder"
+opx files mkdir "$PROFILE_ID" "$MOVE_DIR" --json >/dev/null
+opx files upload "$PROFILE_ID" "$TEST_HOME/local file 雪.txt" "$REMOTE_DIR/move-source 雪.txt" --json >/dev/null
+opx files rename "$PROFILE_ID" "$REMOTE_DIR/move-source 雪.txt" "$REMOTE_DIR/renamed 雪.txt" --json >/dev/null
+opx files read "$PROFILE_ID" "$REMOTE_DIR/renamed 雪.txt" --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["data"]["content"] == "SFTP acceptance text: spaces, quotes, and Unicode 雪\n"'
+expect_error REMOTE_FILE_NOT_FOUND files stat "$PROFILE_ID" "$REMOTE_DIR/move-source 雪.txt" --json
+opx files upload "$PROFILE_ID" "$TEST_HOME/local file 雪.txt" "$REMOTE_DIR/occupied.txt" --json >/dev/null
+expect_error REMOTE_FILE_ALREADY_EXISTS files rename "$PROFILE_ID" "$REMOTE_DIR/renamed 雪.txt" "$REMOTE_DIR/occupied.txt" --json
+opx files rename "$PROFILE_ID" "$REMOTE_DIR/renamed 雪.txt" "$MOVE_DIR/renamed 雪.txt" --json >/dev/null
+expect_error REMOTE_DIRECTORY_NOT_EMPTY files delete "$PROFILE_ID" "$MOVE_DIR" --json
+opx files delete "$PROFILE_ID" "$MOVE_DIR/renamed 雪.txt" --json >/dev/null
+opx files delete "$PROFILE_ID" "$MOVE_DIR" --json >/dev/null
+expect_error REMOTE_FILE_NOT_FOUND files stat "$PROFILE_ID" "$MOVE_DIR" --json
+opx files delete "$PROFILE_ID" "$REMOTE_DIR/occupied.txt" --json >/dev/null
+expect_error REMOTE_FILE_NOT_FOUND files stat "$PROFILE_ID" "$REMOTE_DIR/occupied.txt" --json
 
 printf 'Explicit replacement works.\n' > "$TEST_HOME/local file 雪.txt"
 opx files upload "$PROFILE_ID" "$TEST_HOME/local file 雪.txt" "$REMOTE_TEXT" --overwrite --json >/dev/null
@@ -224,4 +243,4 @@ STATUS_AFTER=$(opx daemon status --json)
 python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert d["manager"]["state"] == "running"' <<< "$STATUS_AFTER"
 opx disconnect "$PROFILE_ID" >/dev/null
 opx daemon stop --json >/dev/null
-printf 'PASS: disposable SFTP fixture verified listing, mkdir, Unicode/special names, text/raw reads, upload/download, 10 MiB binary SHA-256, duplicate protection, explicit replacement, remote permission denial, direct mode alongside a live manager, and changed-host rejection.\n'
+printf 'PASS: disposable SFTP fixture verified listing, mkdir, Unicode/special names, text/raw reads, upload/download, delete, rename/move, empty-directory protection, 10 MiB binary SHA-256, duplicate protection, explicit replacement, remote permission denial, direct mode alongside a live manager, and changed-host rejection.\n'

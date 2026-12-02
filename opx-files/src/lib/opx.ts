@@ -32,6 +32,8 @@ export const opx = {
   upload: (serverId: string, localPath: string, remotePath: string) => invoke<TransferResult>("upload_file", { serverId, localPath, remotePath }),
   download: (serverId: string, remotePath: string, localPath: string) => invoke<TransferResult>("download_file", { serverId, remotePath, localPath }),
   mkdir: (serverId: string, path: string) => invoke("create_directory", { serverId, path }),
+  delete: (serverId: string, path: string) => invoke("delete_remote_entry", { serverId, path }),
+  rename: (serverId: string, sourcePath: string, destinationPath: string) => invoke("rename_remote_entry", { serverId, sourcePath, destinationPath }),
 };
 
 export function remoteJoin(directory: string, name: string): string {

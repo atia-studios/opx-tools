@@ -426,3 +426,53 @@ pub async fn create_directory(
     })
     .await
 }
+
+#[tauri::command]
+pub async fn delete_remote_entry(
+    server_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<Value, OpxError> {
+    let config_dir = PathBuf::clone(&state.config_dir);
+    blocking(move || {
+        let binary = binary(&config_dir)?;
+        json_operation(
+            binary,
+            "files delete",
+            vec![
+                "files".into(),
+                "delete".into(),
+                server_id,
+                path,
+                "--json".into(),
+            ],
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rename_remote_entry(
+    server_id: String,
+    source_path: String,
+    destination_path: String,
+    state: State<'_, AppState>,
+) -> Result<Value, OpxError> {
+    let config_dir = PathBuf::clone(&state.config_dir);
+    blocking(move || {
+        let binary = binary(&config_dir)?;
+        json_operation(
+            binary,
+            "files rename",
+            vec![
+                "files".into(),
+                "rename".into(),
+                server_id,
+                source_path,
+                destination_path,
+                "--json".into(),
+            ],
+        )
+    })
+    .await
+}

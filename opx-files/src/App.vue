@@ -20,6 +20,13 @@ const sortAscending = ref(true);
 const pathDraft = ref("");
 const folderDialog = ref(false);
 const folderName = ref("");
+const renameDialog = ref(false);
+const renameName = ref("");
+const renameTarget = ref<RemoteEntry | null>(null);
+const deleteTarget = ref<RemoteEntry | null>(null);
+const contextMenu = ref<{ x: number; y: number; entry: RemoteEntry } | null>(null);
+const remoteDragSource = ref<{ serverId: string; entry: RemoteEntry } | null>(null);
+const remoteDropTarget = ref("");
 const settingsDialog = ref(false);
 const previewOpen = ref(false);
 const previewName = ref("");
@@ -286,6 +293,116 @@ function selectedRemoteFile(): RemoteEntry | null {
   return entry?.type === "file" ? entry : null;
 }
 
+function supportsFileOperation(operation: string): boolean {
+  return opxInfo.value?.file_operations.includes(operation) ?? false;
+}
+
+function showContextMenu(event: MouseEvent, entry: RemoteEntry) {
+  if (!supportsFileOperation("delete") && !supportsFileOperation("rename")) return;
+  event.preventDefault();
+  selectEntry(entry);
+  contextMenu.value = {
+    x: Math.min(event.clientX, window.innerWidth - 170),
+    y: Math.min(event.clientY, window.innerHeight - 100),
+    entry,
+  };
+}
+
+function beginRename(entry: RemoteEntry) {
+  contextMenu.value = null;
+  renameTarget.value = entry;
+  renameName.value = entry.name;
+  renameDialog.value = true;
+}
+
+async function renameRemoteEntry() {
+  const entry = renameTarget.value;
+  const name = renameName.value;
+  if (!entry || !selectedServerId.value) return;
+  if (!name.trim() || name === "." || name === ".." || name.includes("/") || name.includes("\0")) {
+    pushError({ code: "REMOTE_PATH_INVALID", message: "Enter a valid single filename without slash characters." });
+    return;
+  }
+  const serverId = selectedServerId.value;
+  const sourcePath = entry.path;
+  const destinationPath = remoteJoin(remoteParent(sourcePath), name);
+  clearError();
+  try {
+    await opx.rename(serverId, sourcePath, destinationPath);
+    renameDialog.value = false;
+    renameTarget.value = null;
+    transferNotice.value = `“${entry.name}” renamed to “${name}”.`;
+    if (serverId === selectedServerId.value && remoteParent(sourcePath) === currentPath.value) {
+      await navigate(serverId, currentPath.value, "none");
+    }
+  } catch (reason) { pushError(reason); }
+}
+
+function requestDelete(entry: RemoteEntry) {
+  contextMenu.value = null;
+  deleteTarget.value = entry;
+}
+
+async function deleteRemoteEntry() {
+  const entry = deleteTarget.value;
+  if (!entry || !selectedServerId.value) return;
+  const serverId = selectedServerId.value;
+  const parentDirectory = remoteParent(entry.path);
+  clearError();
+  try {
+    await opx.delete(serverId, entry.path);
+    deleteTarget.value = null;
+    transferNotice.value = `“${entry.name}” deleted.`;
+    if (serverId === selectedServerId.value && parentDirectory === currentPath.value) {
+      await navigate(serverId, parentDirectory, "none");
+    }
+  } catch (reason) { pushError(reason); }
+}
+
+function startRemoteDrag(event: DragEvent, entry: RemoteEntry) {
+  if (!supportsFileOperation("rename") || !event.dataTransfer) return;
+  remoteDragSource.value = { serverId: selectedServerId.value, entry };
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("application/x-opx-files-entry", entry.path);
+  event.dataTransfer.setData("text/plain", entry.name);
+}
+
+function endRemoteDrag() {
+  remoteDragSource.value = null;
+  remoteDropTarget.value = "";
+}
+
+async function dropRemoteEntry(event: DragEvent, folder: RemoteEntry) {
+  event.preventDefault();
+  event.stopPropagation();
+  remoteDropTarget.value = "";
+  const source = remoteDragSource.value;
+  if (!source || folder.type !== "directory" || source.serverId !== selectedServerId.value) return;
+  const item = source.entry;
+  if (item.path === folder.path || (item.type === "directory" && folder.path.startsWith(`${item.path.replace(/\/+$/, "")}/`))) {
+    transferNotice.value = "A folder cannot be moved into itself or one of its subfolders.";
+    return;
+  }
+  const serverId = source.serverId;
+  const destinationPath = remoteJoin(folder.path, item.name);
+  const sourceParent = remoteParent(item.path);
+  clearError();
+  transferCount.value++;
+  transferLabel.value = `Moving ${item.name}`;
+  try {
+    await opx.rename(serverId, item.path, destinationPath);
+    transferNotice.value = `“${item.name}” moved to “${folder.name}”.`;
+    if (serverId === selectedServerId.value && (currentPath.value === sourceParent || currentPath.value === folder.path)) {
+      await navigate(serverId, currentPath.value, "none");
+    }
+  } catch (reason) { pushError(reason); }
+  finally {
+    transferCount.value--;
+    if (transferCount.value === 0) transferLabel.value = "";
+    endRemoteDrag();
+  }
+}
+
 async function downloadEntry(entry: RemoteEntry | null) {
   if (!entry || entry.type !== "file" || !selectedServerId.value) return;
   const destination = await save({ title: "Download remote file", defaultPath: entry.name });
@@ -404,7 +521,7 @@ onUnmounted(() => { unlistenDrop?.(); unlistenClose?.(); });
 </script>
 
 <template>
-  <main class="app-shell" @dragover.prevent="dragHover = true" @dragleave="dragHover = false">
+  <main class="app-shell" @click="contextMenu = null">
     <section v-if="booting" class="splash"><div class="opx-mark">O</div><span class="loader"></span><p>Preparing your workspace…</p></section>
 
     <section v-else-if="!opxInfo?.available || !opxInfo.file_api_available" class="setup-screen">
@@ -480,12 +597,16 @@ onUnmounted(() => { unlistenDrop?.(); unlistenClose?.(); });
             <template v-else-if="entries.length">
               <div class="table-head"><button class="name-column" @click="sort('name')">Name <span v-if="sortBy === 'name'">{{ sortAscending ? "↑" : "↓" }}</span></button><button class="size-column" @click="sort('size')">Size <span v-if="sortBy === 'size'">{{ sortAscending ? "↑" : "↓" }}</span></button><button class="date-column" @click="sort('modified')">Date modified <span v-if="sortBy === 'modified'">{{ sortAscending ? "↑" : "↓" }}</span></button></div>
               <div class="file-list" role="listbox" aria-label="Remote directory contents">
-                <button v-for="entry in sortedEntries" :key="entry.path" class="file-row" :class="{ chosen: selectedPath === entry.path }" role="option" :aria-selected="selectedPath === entry.path" @click="selectEntry(entry)" @dblclick="entry.type === 'directory' ? navigate(selectedServerId, entry.path) : openPreview(entry)">
+                <button v-for="entry in sortedEntries" :key="entry.path" :draggable="supportsFileOperation('rename')" class="file-row" :class="{ chosen: selectedPath === entry.path, 'drop-target': remoteDropTarget === entry.path }" role="option" :aria-selected="selectedPath === entry.path" @click="selectEntry(entry)" @dblclick="entry.type === 'directory' ? navigate(selectedServerId, entry.path) : openPreview(entry)" @contextmenu.prevent="showContextMenu($event, entry)" @dragstart="startRemoteDrag($event, entry)" @dragend="endRemoteDrag" @dragover.prevent="entry.type === 'directory' && supportsFileOperation('rename') && (remoteDropTarget = entry.path)" @dragleave="remoteDropTarget = ''" @drop="dropRemoteEntry($event, entry)">
                   <span class="name-cell"><span class="file-icon" :class="`icon-${entryIcon(entry)}`"><svg v-if="entry.type === 'directory'" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H10l2 2h7.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg><svg v-else-if="entry.type === 'symlink'" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20.1l1.1-1.1"/></svg><svg v-else viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zM14 3v5h5M9 13h7M9 17h7"/></svg></span><span class="file-name" :title="entry.name">{{ entry.name }}</span><span v-if="entry.type === 'symlink'" class="type-chip">Alias</span></span>
                   <span class="size-cell">{{ entry.type === "directory" ? "—" : formatBytes(entry.size_bytes) }}</span><span class="date-cell">{{ formatDate(entry.modified_at) }}</span><span class="row-action">{{ entry.type === "directory" ? "›" : "" }}</span>
                 </button>
               </div>
             </template>
+            <div v-if="contextMenu" class="context-menu" role="menu" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" @click.stop>
+              <button v-if="supportsFileOperation('rename')" role="menuitem" @click="beginRename(contextMenu.entry)">Rename</button>
+              <button v-if="supportsFileOperation('delete')" role="menuitem" class="destructive" @click="requestDelete(contextMenu.entry)">Delete</button>
+            </div>
           </div>
 
           <footer class="statusbar"><div class="status-left"><span class="status-indicator" :class="{ running: manager.available }"></span><span>{{ managerLabel }}</span><template v-if="selectedServer"><span class="status-separator">·</span><span class="status-server">{{ selectedServer.name }}: {{ stateLabel(connectedState) }}</span></template></div><div class="status-right"><span class="transport-indicator"></span><span>File access uses independent direct SFTP</span><template v-if="selectedServer && manager.available"><button class="manager-action" @click="toggleManagerConnection">{{ connectedState === "connected" ? "Disconnect manager" : "Connect manager" }}</button></template><span v-if="transferCount" class="transfer-status"><span class="loader tiny"></span>{{ transferLabel }}<template v-if="transferTotal > 1"> · {{ transferDone }} of {{ transferTotal }}</template></span></div></footer>
@@ -495,8 +616,12 @@ onUnmounted(() => { unlistenDrop?.(); unlistenClose?.(); });
 
     <div v-if="folderDialog" class="modal-backdrop" @click.self="folderDialog = false"><section class="modal small-modal"><div class="modal-top"><div><span class="eyebrow">REMOTE DIRECTORY</span><h2>New folder</h2></div><button class="icon-button close-button" aria-label="Close" @click="folderDialog = false">×</button></div><p class="modal-description">Create a folder in <span class="mono">{{ currentPath }}</span>.</p><label class="field-label" for="folder-name">Folder name</label><input id="folder-name" v-model="folderName" class="text-input" autofocus @keydown.enter="createFolder" @keydown.esc="folderDialog = false" /><p v-if="error" class="inline-error">{{ error.message }}</p><div class="modal-actions"><button class="button secondary" @click="folderDialog = false">Cancel</button><button class="button primary" :disabled="!folderName.trim()" @click="createFolder">Create folder</button></div></section></div>
 
+    <div v-if="renameDialog && renameTarget" class="modal-backdrop" @click.self="renameDialog = false"><section class="modal small-modal"><div class="modal-top"><div><span class="eyebrow">REMOTE ITEM</span><h2>Rename</h2></div><button class="icon-button close-button" aria-label="Close" @click="renameDialog = false">×</button></div><p class="modal-description">Rename <span class="mono">{{ renameTarget.name }}</span>. Existing items will not be replaced.</p><label class="field-label" for="rename-name">New name</label><input id="rename-name" v-model="renameName" class="text-input" autofocus @keydown.enter="renameRemoteEntry" @keydown.esc="renameDialog = false" /><p v-if="error" class="inline-error">{{ error.message }}</p><div class="modal-actions"><button class="button secondary" @click="renameDialog = false">Cancel</button><button class="button primary" :disabled="!renameName.trim()" @click="renameRemoteEntry">Rename</button></div></section></div>
+
+    <div v-if="deleteTarget" class="modal-backdrop" @click.self="deleteTarget = null"><section class="modal small-modal"><div class="modal-top"><div><span class="eyebrow">REMOTE ITEM</span><h2>Delete item?</h2></div><button class="icon-button close-button" aria-label="Close" @click="deleteTarget = null">×</button></div><p class="modal-description">Delete <span class="mono">{{ deleteTarget.name }}</span>? This cannot be undone. Directories must be empty; no recursive deletion is performed.</p><p v-if="error" class="inline-error">{{ error.message }}</p><div class="modal-actions"><button class="button secondary" @click="deleteTarget = null">Cancel</button><button class="button danger" @click="deleteRemoteEntry">Delete</button></div></section></div>
+
     <div v-if="previewOpen" class="modal-backdrop" @click.self="previewOpen = false"><section class="modal preview-modal"><div class="modal-top"><div class="preview-heading"><span class="file-icon icon-text"><svg viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zM14 3v5h5M9 13h7M9 17h7"/></svg></span><div><span class="eyebrow">READ-ONLY PREVIEW</span><h2>{{ previewName }}</h2><div class="preview-path" :title="previewPath">{{ previewPath }} · {{ formatBytes(previewSize) }}</div></div></div><button class="icon-button close-button" aria-label="Close preview" @click="previewOpen = false">×</button></div><div v-if="previewLoading" class="preview-wait"><span class="loader"></span>Reading text file…</div><div v-else-if="previewError" class="preview-unavailable"><span class="error-symbol">!</span><div><strong>Preview unavailable</strong><p>{{ previewError.message }}</p><p v-if="previewError.code === 'FILE_TOO_LARGE_FOR_JSON' || previewError.code === 'FILE_NOT_UTF8'">Download the file to open it with another application.</p></div></div><pre v-else class="preview-content">{{ previewText }}</pre><div class="modal-actions preview-actions"><span class="preview-limit">UTF-8 text · maximum 1 MiB</span><button class="button secondary" @click="previewOpen = false">Close</button><button class="button primary" :disabled="previewLoading" @click="downloadEntry({ name: previewName, path: previewPath, type: 'file', size_bytes: previewSize, modified_at: null })">↓ Download</button></div></section></div>
 
-    <div v-if="settingsDialog" class="modal-backdrop" @click.self="settingsDialog = false"><section class="modal settings-modal"><div class="modal-top"><div><span class="eyebrow">PREFERENCES</span><h2>Settings</h2></div><button class="icon-button close-button" aria-label="Close settings" @click="settingsDialog = false">×</button></div><div class="setting-block"><div class="setting-heading">OPX Connect</div><p class="setting-copy">OPX Files uses the installed executable for registered servers, identity selection, host verification and all SFTP operations.</p><div class="setting-info"><span>Version</span><strong>{{ opxInfo?.version ?? "Not detected" }}</strong><span>File API</span><strong>{{ opxInfo?.file_api_available ? `Available · v${opxInfo.file_api_version}` : "Unavailable" }}</strong><span>Executable</span><code :title="opxInfo?.path ?? ''">{{ opxInfo?.path ?? "Not selected" }}</code></div><div class="setting-actions"><button class="button secondary" @click="chooseExecutable">Change executable</button><button class="button ghost" @click="loadApp">Refresh servers</button></div></div><div class="settings-note">File connections are independent direct SFTP sessions. A running manager connection is optional and never required to browse files.</div></section></div>
+    <div v-if="settingsDialog" class="modal-backdrop" @click.self="settingsDialog = false"><section class="modal settings-modal"><div class="modal-top"><div><span class="eyebrow">PREFERENCES</span><h2>Settings</h2></div><button class="icon-button close-button" aria-label="Close settings" @click="settingsDialog = false">×</button></div><div class="setting-block"><div class="setting-heading">OPX Connect</div><p class="setting-copy">OPX Files uses the installed executable for registered servers, identity selection, host verification and all SFTP operations.</p><div class="setting-info"><span>Version</span><strong>{{ opxInfo?.version ?? "Not detected" }}</strong><span>File API</span><strong>{{ opxInfo?.file_api_available ? `Available · v${opxInfo.file_api_version}` : "Unavailable" }}</strong><span>Remote actions</span><strong>{{ supportsFileOperation("delete") && supportsFileOperation("rename") ? "Rename, move, delete available" : "Update OPX Connect to enable" }}</strong><span>Executable</span><code :title="opxInfo?.path ?? ''">{{ opxInfo?.path ?? "Not selected" }}</code></div><div class="setting-actions"><button class="button secondary" @click="chooseExecutable">Change executable</button><button class="button ghost" @click="loadApp">Refresh servers</button></div></div><div class="settings-note">File connections are independent direct SFTP sessions. A running manager connection is optional and never required to browse files.</div></section></div>
   </main>
 </template>

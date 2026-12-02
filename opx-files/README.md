@@ -45,14 +45,16 @@ open "src-tauri/target/release/bundle/macos/OPX Files.app"
 3. Register and verify servers in OPX Connect as usual. OPX Files lists their saved names and stable IDs; no SSH details or credentials are entered here.
 4. Select a server to list its SFTP home directory. Use Home, Root, the path field, breadcrumbs, Back/Forward, and Parent to navigate.
 5. Create folders, upload individual local files using the toolbar or Finder drag-and-drop, preview supported UTF-8 text, or download regular files using the save dialog.
+6. Right-click a remote item to rename or delete it. Drag a remote item onto a listed remote folder to move it there. These actions appear when the selected OPX Connect executable advertises `delete` and `rename` support.
 
 All browsing and file transfers use independent direct SFTP sessions. A running OPX Connect manager and a connected persistent manager connection are optional; manager Connect/Disconnect controls are separate and are not prerequisites for file access. Unknown or changed host identities remain blocked by OPX Connect.
 
 ## Safety and current limitations
 
 - The UI uses native open/save dialogs and narrow Tauri commands. There is no generic shell command, SSH key access, remote agent, web server, analytics, or cloud service.
-- The initial application supports one-file downloads and non-recursive uploads. Multi-file uploads run sequentially. Remote files are never automatically overwritten; choose a different name if the destination exists.
-- OPX Connect's current upload replacement behavior is not atomic and is intentionally not offered here. Failed/interrupted uploads can leave a partial remote file; OPX Files warns about this and never deletes remote files.
+- The initial application supports one-file downloads and non-recursive uploads. Multi-file uploads run sequentially. Remote files are never automatically overwritten by upload; rename/move checks that its destination does not exist, though SFTP v3 cannot make that check-and-rename atomic against another concurrent client.
+- Delete is confirmed in the UI, removes only a single file/symlink or an empty directory, never recurses, and protects the remote root and account home. Rename/move uses OPX Connect's SFTP API; directory moves into themselves or descendants are rejected. Operations still obey remote account permissions.
+- OPX Connect's current upload replacement behavior is not atomic and is intentionally not offered here. Failed/interrupted uploads can leave a partial remote file; OPX Files warns about this and does not automatically remove partial uploads.
 - Transfers have an indeterminate activity indicator because the OPX Connect API has no progress events. There is no cancellation or transfer resume. Closing during a transfer requests confirmation; an interrupted remote partial upload may remain.
 - Text preview is read-only, UTF-8 only and limited to 1 MiB by OPX Connect. Binary, unsupported-extension, oversized and non-UTF-8 files should be downloaded.
 - JSON filename/path representation requires UTF-8, as defined by OPX Connect API v1. The remote account's SFTP-visible filesystem is accessed as-is, not sandboxed by OPX Files.

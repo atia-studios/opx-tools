@@ -16,6 +16,8 @@ opx-connect files upload SERVER_ID LOCAL_PATH REMOTE_PATH --overwrite --json
 opx-connect files download SERVER_ID REMOTE_PATH LOCAL_PATH --json
 opx-connect files download SERVER_ID REMOTE_PATH LOCAL_PATH --overwrite --json
 opx-connect files mkdir SERVER_ID REMOTE_PATH --json
+opx-connect files delete SERVER_ID REMOTE_PATH --json
+opx-connect files rename SERVER_ID SOURCE_PATH DESTINATION_PATH --json
 opx-connect capabilities --json
 ```
 
@@ -45,7 +47,7 @@ A SFTP protocol response that makes no progress is bounded by a 30-second respon
 
 Before each operation, OPX resolves the registered UUID/name, validates any explicitly selected identity reference, and requires the saved approved host-key fingerprint to still match approved local `known_hosts` material. Native OpenSSH runs with its user config disabled, strict host checking, the selected identity enforcement already used by OPX, public-key-only batch authentication, no forwarding/proxy, and no ControlMaster attachment. Unknown/changed host keys are not accepted or replaced. Password/passphrase prompts are disabled; unlock a protected selected key in the existing SSH agent before invoking the API. Authentication and file operations run as the registered remote user. Access denied by remote filesystem permissions is not bypassed.
 
-Implemented error families include `SERVER_NOT_FOUND`, `SERVER_AMBIGUOUS`, `HOST_KEY_UNTRUSTED`, `HOST_KEY_CHANGED`, `SSH_NOT_AVAILABLE`, `AUTHENTICATION_FAILED`, `REMOTE_FILE_NOT_FOUND`, `REMOTE_PERMISSION_DENIED`, `REMOTE_FILE_ALREADY_EXISTS`, `REMOTE_NOT_A_FILE`, `REMOTE_PATH_INVALID`, `LOCAL_FILE_NOT_FOUND`, `LOCAL_FILE_ALREADY_EXISTS`, `LOCAL_PATH_INVALID`, `LOCAL_PERMISSION_DENIED`, `SFTP_UNAVAILABLE`, `SFTP_PROTOCOL_ERROR`, `TRANSFER_INTERRUPTED`, `TRANSFER_TIMEOUT`, `TRANSFER_INCOMPLETE`, `FILE_TOO_LARGE_FOR_JSON`, `FILE_NOT_UTF8`, `FILE_OPERATION_LIMIT`, and `FILE_OPERATION_UNSUPPORTED`. Unknown remote SFTP failure statuses remain a protocol error rather than being falsely classified as a specific filesystem error. Error messages contain no credentials or private-key content.
+Implemented error families include `SERVER_NOT_FOUND`, `SERVER_AMBIGUOUS`, `HOST_KEY_UNTRUSTED`, `HOST_KEY_CHANGED`, `SSH_NOT_AVAILABLE`, `AUTHENTICATION_FAILED`, `REMOTE_FILE_NOT_FOUND`, `REMOTE_PERMISSION_DENIED`, `REMOTE_FILE_ALREADY_EXISTS`, `REMOTE_DIRECTORY_NOT_EMPTY`, `REMOTE_NOT_A_FILE`, `REMOTE_NOT_A_DIRECTORY`, `REMOTE_PATH_INVALID`, `LOCAL_FILE_NOT_FOUND`, `LOCAL_FILE_ALREADY_EXISTS`, `LOCAL_PATH_INVALID`, `LOCAL_PERMISSION_DENIED`, `SFTP_UNAVAILABLE`, `SFTP_PROTOCOL_ERROR`, `TRANSFER_INTERRUPTED`, `TRANSFER_TIMEOUT`, `TRANSFER_INCOMPLETE`, `FILE_TOO_LARGE_FOR_JSON`, `FILE_NOT_UTF8`, `FILE_OPERATION_LIMIT`, and `FILE_OPERATION_UNSUPPORTED`. Unknown remote SFTP failure statuses remain a protocol error rather than being falsely classified as a specific filesystem error. Error messages contain no credentials or private-key content.
 
 ## JavaScript integration
 
@@ -109,7 +111,7 @@ async function uploadFile(serverId, localPath, remotePath) {
 
 ## Current limitations
 
-SFTP managed connection reuse, atomic remote upload finalization, progress events, recursive directory operations, deletion, permission editing and arbitrary remote command execution are not implemented. File operations do not auto-create parent directories and do not prompt for credentials. Remote upload failures/cancellation can leave partial files. The initial API intentionally does not expose a separate authentication mechanism or public network listener.
+SFTP managed connection reuse, atomic remote upload finalization, progress events, recursive directory operations, permission editing and arbitrary remote command execution are not implemented. `files delete` removes one file or symbolic link, or removes an empty directory; it never recursively deletes and protects the SFTP root and account home directory. `files rename` checks that the destination does not exist before using the SFTP v3 rename request, and refuses directory moves into the item itself or a descendant. SFTP v3 has no atomic no-replace rename primitive, so a separate client could create the destination between the check and rename; do not use rename where that race would be unacceptable. Both operations run with the registered account's normal filesystem permissions. File operations do not auto-create parent directories and do not prompt for credentials. Remote upload failures/cancellation can leave partial files. The initial API intentionally does not expose a separate authentication mechanism or public network listener.
 
 ## Rebuild, install, and personal smoke test
 

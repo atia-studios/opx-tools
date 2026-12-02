@@ -4,6 +4,7 @@ export interface OpxInfo {
   version: string | null;
   file_api_available: boolean;
   file_api_version: number | null;
+  file_operations: string[];
   message: string | null;
 }
 

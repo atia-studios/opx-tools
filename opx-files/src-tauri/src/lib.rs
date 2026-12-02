@@ -25,7 +25,9 @@ pub fn run() {
             commands::read_text_file,
             commands::upload_file,
             commands::download_file,
-            commands::create_directory
+            commands::create_directory,
+            commands::delete_remote_entry,
+            commands::rename_remote_entry
         ])
         .run(tauri::generate_context!())
         .expect("error while running OPX Files");

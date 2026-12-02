@@ -198,6 +198,8 @@ fn main() -> ExitCode {
                     files::FileAction::Upload { json, .. } => ("files upload", *json),
                     files::FileAction::Download { json, .. } => ("files download", *json),
                     files::FileAction::Mkdir { json, .. } => ("files mkdir", *json),
+                    files::FileAction::Delete { json, .. } => ("files delete", *json),
+                    files::FileAction::Rename { json, .. } => ("files rename", *json),
                 };
                 output::finish(
                     command,

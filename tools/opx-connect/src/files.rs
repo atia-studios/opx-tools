@@ -85,6 +85,24 @@ pub enum FileAction {
         #[arg(long)]
         json: bool,
     },
+    /// Delete a remote file or an empty directory (never recursive).
+    Delete {
+        server_id: String,
+        #[arg(allow_hyphen_values = true)]
+        remote_path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename or move one remote file/directory without replacing an existing destination.
+    Rename {
+        server_id: String,
+        #[arg(allow_hyphen_values = true)]
+        source_path: String,
+        #[arg(allow_hyphen_values = true)]
+        destination_path: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -465,6 +483,39 @@ impl SftpSession {
             );
         }
         match parse_status(payload) {
+            Ok((code, _)) if code == 4 => {
+                let message = parse_string(payload, 4)
+                    .ok()
+                    .map(|(message, _)| String::from_utf8_lossy(message).to_ascii_lowercase())
+                    .unwrap_or_default();
+                if message.contains("directory not empty") || message.contains("not empty") {
+                    err(
+                        "REMOTE_DIRECTORY_NOT_EMPTY",
+                        "The remote directory is not empty; OPX Files never deletes directories recursively.",
+                        33,
+                    )
+                } else if message.contains("already exists") || message.contains("file exists") {
+                    err(
+                        "REMOTE_FILE_ALREADY_EXISTS",
+                        "The remote destination already exists; no item was replaced.",
+                        31,
+                    )
+                } else if message.contains("not a directory") {
+                    err(
+                        "REMOTE_NOT_A_DIRECTORY",
+                        "The remote path is not a directory.",
+                        33,
+                    )
+                } else if message.contains("is a directory") {
+                    err(
+                        "REMOTE_NOT_A_FILE",
+                        "The remote path is a directory, not a file.",
+                        33,
+                    )
+                } else {
+                    sftp_error(code)
+                }
+            }
             Ok((code, _)) => sftp_error(code),
             Err(error) => error,
         }
@@ -614,6 +665,19 @@ impl SftpSession {
         body.extend_from_slice(&offset.to_be_bytes());
         put_string(&mut body, data)?;
         self.expect_ok(6, &body)
+    }
+
+    fn remove(&mut self, path: &[u8], directory: bool) -> Result<()> {
+        let mut body = Vec::new();
+        put_string(&mut body, path)?;
+        self.expect_ok(if directory { 15 } else { 13 }, &body)
+    }
+
+    fn rename(&mut self, source: &[u8], destination: &[u8]) -> Result<()> {
+        let mut body = Vec::new();
+        put_string(&mut body, source)?;
+        put_string(&mut body, destination)?;
+        self.expect_ok(18, &body)
     }
 
     fn close_handle(&mut self, handle: &[u8]) -> Result<()> {
@@ -787,6 +851,22 @@ fn join_remote(parent: &[u8], name: &str) -> Result<String> {
     full.extend_from_slice(name);
     String::from_utf8(full).map_err(|_| invalid_remote_path())
 }
+fn protected_path_component(path: &str) -> bool {
+    matches!(
+        path.trim_end_matches('/').rsplit('/').next(),
+        Some("." | "..")
+    )
+}
+
+fn remote_parent(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((parent, _)) => parent,
+        None => ".",
+    }
+}
+
 fn open_session(root: &Path, selector: &str) -> Result<(crate::config::Profile, SftpSession)> {
     let profile = cli::find_profile(root, selector)?;
     let session = SftpSession::connect(&profile)?;
@@ -1193,6 +1273,109 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
                 }
                 Err(error) => Err(error),
             }
+        }
+        FileAction::Delete {
+            server_id,
+            remote_path: path,
+            ..
+        } => {
+            if path.trim_end_matches('/').is_empty() || protected_path_component(&path) {
+                return Err(err(
+                    "REMOTE_PATH_INVALID",
+                    "The remote root, current directory, or parent directory cannot be deleted directly.",
+                    33,
+                ));
+            }
+            let (profile, mut session) = open_session(root, &server_id)?;
+            let path_bytes = remote_path(&path)?;
+            let attrs = session.stat(&path_bytes, false)?;
+            let directory = attrs.mode.is_some_and(|mode| mode & 0o170000 == 0o040000);
+            if directory {
+                let (_, entries) = session.list(&path_bytes)?;
+                if !entries.is_empty() {
+                    return Err(err(
+                        "REMOTE_DIRECTORY_NOT_EMPTY",
+                        "The remote directory is not empty; OPX Files never deletes directories recursively.",
+                        33,
+                    ));
+                }
+                let resolved = session.realpath(&path_bytes)?;
+                let home = session.realpath(b".")?;
+                if resolved == b"/" || resolved == home {
+                    return Err(err(
+                        "REMOTE_PATH_INVALID",
+                        "The remote filesystem root and account home directory are protected from deletion.",
+                        33,
+                    ));
+                }
+            }
+            session.remove(&path_bytes, directory)?;
+            Ok(
+                json!({"server_id":profile.id,"path":path,"type":file_type(&attrs),"connection_mode":"direct","deleted":true}),
+            )
+        }
+        FileAction::Rename {
+            server_id,
+            source_path,
+            destination_path,
+            ..
+        } => {
+            if source_path == destination_path
+                || source_path.trim_end_matches('/').is_empty()
+                || destination_path.trim_end_matches('/').is_empty()
+                || protected_path_component(&source_path)
+                || protected_path_component(&destination_path)
+            {
+                return Err(err(
+                    "REMOTE_PATH_INVALID",
+                    "Choose distinct remote item paths; root, current-directory, and parent-directory paths cannot be renamed.",
+                    33,
+                ));
+            }
+            let (profile, mut session) = open_session(root, &server_id)?;
+            let source = remote_path(&source_path)?;
+            let destination = remote_path(&destination_path)?;
+            let attrs = session.stat(&source, false)?;
+            if attrs.mode.is_some_and(|mode| mode & 0o170000 == 0o040000) {
+                let resolved_source = session.realpath(&source)?;
+                let home = session.realpath(b".")?;
+                if resolved_source == b"/" || resolved_source == home {
+                    return Err(err(
+                        "REMOTE_PATH_INVALID",
+                        "The remote filesystem root and account home directory are protected from renaming.",
+                        33,
+                    ));
+                }
+                let resolved_parent =
+                    session.realpath(&remote_path(remote_parent(&destination_path))?)?;
+                let mut child_prefix = resolved_source.clone();
+                if !child_prefix.ends_with(b"/") {
+                    child_prefix.push(b'/');
+                }
+                if resolved_parent == resolved_source || resolved_parent.starts_with(&child_prefix)
+                {
+                    return Err(err(
+                        "REMOTE_PATH_INVALID",
+                        "A directory cannot be moved into itself or one of its descendants.",
+                        33,
+                    ));
+                }
+            }
+            match session.stat(&destination, false) {
+                Ok(_) => {
+                    return Err(err(
+                        "REMOTE_FILE_ALREADY_EXISTS",
+                        "The rename or move destination already exists; no item was replaced.",
+                        31,
+                    ));
+                }
+                Err(error) if error.1 == "REMOTE_FILE_NOT_FOUND" => {}
+                Err(error) => return Err(error),
+            }
+            session.rename(&source, &destination)?;
+            Ok(
+                json!({"server_id":profile.id,"source_path":source_path,"destination_path":destination_path,"type":file_type(&attrs),"connection_mode":"direct","renamed":true}),
+            )
         }
     }
 }
