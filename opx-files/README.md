@@ -30,7 +30,13 @@ The macOS application bundle is generated at:
 src-tauri/target/release/bundle/macos/OPX Files.app
 ```
 
-This local build is not signed or notarized for public distribution. No system security controls need to be disabled.
+This local build is ad-hoc signed and not notarized for public distribution. It includes the macOS Local Network usage description. The product owner verified that the packaged app launches normally through Launch Services and can browse and upload files to his registered Linux server. No system security controls need to be disabled.
+
+Launch the built application with:
+
+```sh
+open "src-tauri/target/release/bundle/macos/OPX Files.app"
+```
 
 ## Using OPX Files
 
