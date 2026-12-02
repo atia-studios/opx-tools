@@ -1,6 +1,6 @@
 # CLI contract v1
 
-Commands: `--help`, `--version`, `init`, `status`, `list`, `doctor`, `setup`, `add`, `info`, `test`, `refresh`, `edit`, `remove`, `ssh`, `daemon run|start|stop|restart|status|enable|disable`, `connect`, `disconnect`, `reconnect`, `pause`, `resume`, `capabilities --json`, `config path`, and `config show`. The manager control commands currently require the Unix manager prototype; OS startup enable/disable returns `STARTUP_INTEGRATION_UNAVAILABLE`. No arguments opens a blocking line-oriented menu on a terminal. It reads the actual registry: empty means Setup/Exit onboarding; registered profiles mean the dashboard. Corrupt or unreadable state is a configuration error, never an empty-registry signal. Non-TTY no-argument invocation prints usage. EOF exits cleanly; Ctrl+C uses the OS interrupt action; no terminal mode is changed.
+Commands: `--help`, `--version`, `init`, `status`, `list`, `doctor`, `setup`, `add`, `info`, `test`, `refresh`, `edit`, `remove`, `ssh`, `files list|stat|read|upload|download|mkdir`, `daemon run|start|stop|restart|status|enable|disable`, `connect`, `disconnect`, `reconnect`, `pause`, `resume`, `capabilities --json`, `config path`, and `config show`. `files` invokes an independent native OpenSSH SFTP subsystem; managed reuse and fallback are not used. The manager control commands currently require the Unix manager prototype; OS startup enable/disable returns `STARTUP_INTEGRATION_UNAVAILABLE`. No arguments opens a blocking line-oriented menu on a terminal. It reads the actual registry: empty means Setup/Exit onboarding; registered profiles mean the dashboard. Corrupt or unreadable state is a configuration error, never an empty-registry signal. Non-TTY no-argument invocation prints usage. EOF exits cleanly; Ctrl+C uses the OS interrupt action; no terminal mode is changed.
 
 ## Registration and management
 
@@ -34,7 +34,7 @@ opx-connect test --host HOST [--username USER] [--port PORT] [--json] [--no-anim
 
 ## JSON response behavior
 
-`status`, `list`, `info`, `test`, `refresh`, `doctor`, and `config show` support `--json`. JSON writes exactly one UTF-8 response envelope plus newline to stdout; it emits no ANSI, prompts, progress animation or presentation delay. On successful profile `test`/`refresh`, data includes the stable profile ID, verification result, server information and `persisted:true`; direct `test --host` reports `persisted:false`. Unknown-host intervention returns `HOST_KEY_UNTRUSTED` without modifying trust. Errors are `{code,message}` with optional structured `details`; stderr is outside the JSON protocol.
+`status`, `list`, `info`, `test`, `refresh`, `doctor`, `config show`, and all `files` operations support `--json` (except raw `files read`, which streams bytes unless `--json` is supplied). JSON writes exactly one UTF-8 response envelope plus newline to stdout; it emits no ANSI, prompts, progress animation or presentation delay. On successful profile `test`/`refresh`, data includes the stable profile ID, verification result, server information and `persisted:true`; direct `test --host` reports `persisted:false`. Unknown-host intervention returns `HOST_KEY_UNTRUSTED` without modifying trust. Errors are `{code,message}` with optional structured `details`; stderr is outside the JSON protocol.
 
 | Command | Data |
 |---|---|

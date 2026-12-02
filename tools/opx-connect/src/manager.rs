@@ -1351,7 +1351,15 @@ pub fn capabilities() -> Value {
         "persistent_connection": cfg!(unix),
         "connection_reuse": cfg!(unix),
         "automatic_startup": cfg!(target_os = "macos"),
-        "platform_runtime_verified": false
+        "platform_runtime_verified": false,
+        "file_access": {
+            "available": true,
+            "protocol": "sftp",
+            "api_version": 1,
+            "managed_reuse": false,
+            "operations": ["list", "stat", "read", "upload", "download", "mkdir"],
+            "transfer_progress": false
+        }
     })
 }
 

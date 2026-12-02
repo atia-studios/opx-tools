@@ -144,3 +144,14 @@ The test run was manually PTY-driven; Compose does not automate OPX's interactiv
 ## Limitations
 
 The two-service fixture supports independent transport interruption, authorization state and host-key rotation, but does not automatically exercise network loss during remote key append, nonstandard `AuthorizedKeysFile`, OpenSSH 10 per-source penalties, or every interactive cancellation path. It runs Linux OpenSSH in isolated Docker containers, not a VM or public VPS. Docker is only test infrastructure, never an OPX runtime dependency.
+
+## Phase 1.6.1 SFTP file-access acceptance
+
+Build the release executable and run the isolated API test:
+
+```sh
+cargo build --locked --release -p opx-connect
+OPX_CONNECT_BIN="$PWD/target/release/opx-connect" bash tools/opx-connect/tests/linux-ssh/file-access-acceptance.sh
+```
+
+The script starts only this disposable fixture, checks the Docker host key against its fixture fingerprint, creates a unique temporary OPX home and Ed25519 identity, and provisions only that test public key into the disposable `opx-test` account. It checks JSON listing and metadata, default-home resolution, mkdir, special/Unicode names, raw/JSON text reads, text and 10 MiB binary upload/download and SHA-256 equality, duplicate rejection, explicit overwrite, remote permission denial, direct SFTP while the managed connection is active, and strict rejection after fixture host-key rotation. A trap restores the fixture's original host key, removes the test key and UUID-scoped remote directory, stops the test manager, and deletes only its temporary home. It never reads the fixture password or accesses a personal server. Run only against this repository's disposable containers; do not adapt it to a production host.

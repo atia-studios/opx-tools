@@ -14,5 +14,9 @@ The immediate macOS-to-Linux operational path is prioritized. The following work
 - Additional dashboard refinements.
 - Public distribution and automatic updates.
 - Extended security and stress testing.
+- Managed SFTP reuse after protocol/host-trust compatibility review.
+- Atomic remote upload staging/finalization where server support permits.
+- Transfer-progress event support for consuming applications.
+- More exhaustive SFTP cancellation, stalled-transfer and server-compatibility coverage.
 
 These are deferred follow-ups, not blockers for the focused macOS/Linux usage described in the installation guide. Public publication and releases remain out of scope.

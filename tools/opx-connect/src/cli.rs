@@ -88,6 +88,11 @@ pub enum Action {
     Ssh {
         server_id: String,
     },
+    /// Access registered remote files through native OpenSSH SFTP.
+    Files {
+        #[command(subcommand)]
+        action: crate::files::FileAction,
+    },
     Keys {
         #[command(subcommand)]
         action: KeysAction,
@@ -222,6 +227,7 @@ impl Action {
             Self::Edit { .. } => ("edit", false),
             Self::Remove { .. } => ("remove", false),
             Self::Ssh { .. } => ("ssh", false),
+            Self::Files { .. } => ("files", false),
             Self::Keys { .. } => ("keys", false),
             Self::Auth { .. } => ("auth", false),
             Self::Daemon { .. } => ("daemon", false),

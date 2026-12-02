@@ -1166,6 +1166,17 @@ fn ssh_args(
     args
 }
 
+pub fn sftp_args(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+) -> Vec<String> {
+    let mut args = ssh_args(details, trust, "sftp", identity_file, false);
+    let host_index = args.len() - 2;
+    args.splice(host_index..host_index, ["-T".into(), "-s".into()]);
+    args
+}
+
 fn classify_ssh_error(output: &ProcessOutput, operation: &'static str) -> ConnectionError {
     let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
     if diagnostic.contains("permission denied")
@@ -1696,6 +1707,32 @@ mod tests {
         );
         assert_eq!(args.last().unwrap(), "printf 'fixed'");
         assert!(!args.iter().any(|arg| arg.starts_with("IdentityFile=")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sftp_arguments_use_direct_strict_noninteractive_subsystem() {
+        let directory = tempfile::tempdir().unwrap();
+        let trust = TrustStore {
+            _directory: tempfile::tempdir().unwrap(),
+            path: directory.path().join("known_hosts"),
+        };
+        let details = ServerDetails {
+            name: "test".into(),
+            host: "server.example".into(),
+            username: "opx-test".into(),
+            port: 2222,
+        };
+        let args = sftp_args(&details, &trust, None);
+        let target = args.iter().position(|arg| arg == "server.example").unwrap();
+        assert_eq!(&args[target - 2..target], ["-T", "-s"]);
+        assert_eq!(&args[target..], ["server.example", "sftp"]);
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+        assert!(args.iter().any(|arg| arg == "StrictHostKeyChecking=yes"));
+        assert!(args.iter().any(|arg| arg == "ControlMaster=no"));
+        assert!(args.iter().any(|arg| arg == "ControlPath=none"));
+        assert!(args.iter().any(|arg| arg == "GlobalKnownHostsFile=none"));
+        assert!(!args.iter().any(|arg| arg == "ControlMaster=auto"));
     }
 
     #[cfg(unix)]

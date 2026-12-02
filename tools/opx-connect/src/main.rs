@@ -4,6 +4,7 @@ mod connection;
 mod connectivity;
 mod doctor;
 mod error;
+mod files;
 mod input;
 mod interactive;
 mod keys;
@@ -189,6 +190,22 @@ fn main() -> ExitCode {
                 }),
             )
             .into(),
+            cli::Action::Files { action } => {
+                let (command, json) = match &action {
+                    files::FileAction::List { json, .. } => ("files list", *json),
+                    files::FileAction::Stat { json, .. } => ("files stat", *json),
+                    files::FileAction::Read { json, .. } => ("files read", *json),
+                    files::FileAction::Upload { json, .. } => ("files upload", *json),
+                    files::FileAction::Download { json, .. } => ("files download", *json),
+                    files::FileAction::Mkdir { json, .. } => ("files mkdir", *json),
+                };
+                output::finish(
+                    command,
+                    json,
+                    paths::root().and_then(|root| files::run(&root, action)),
+                )
+                .into()
+            }
             cli::Action::Keys { action } => {
                 let json = matches!(
                     &action,
