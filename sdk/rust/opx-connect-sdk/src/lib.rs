@@ -3,8 +3,8 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     env, fs,
-    panic::{AssertUnwindSafe, catch_unwind},
     io::{BufRead, BufReader, Read, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
