@@ -1570,10 +1570,10 @@ fn drain_progress<R: Read>(
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 if let Some(payload) = line.strip_prefix(b"OPX_PROGRESS ") {
-                    if let Ok(event) = serde_json::from_slice::<TransferProgress>(payload) {
-                        if let Some(callback) = &progress {
-                            let _ = catch_unwind(AssertUnwindSafe(|| callback(event)));
-                        }
+                    if let Ok(event) = serde_json::from_slice::<TransferProgress>(payload)
+                        && let Some(callback) = &progress
+                    {
+                        let _ = catch_unwind(AssertUnwindSafe(|| callback(event)));
                     }
                     continue;
                 }

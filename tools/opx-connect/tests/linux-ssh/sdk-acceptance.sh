@@ -23,6 +23,10 @@ REMOTE_CREATED=0
 cleanup() {
     status=$?
     trap - EXIT HUP INT TERM
+    if [[ -n "${CONSUMER_PID:-}" ]] && kill -0 "$CONSUMER_PID" 2>/dev/null; then
+        kill "$CONSUMER_PID" 2>/dev/null || true
+        wait "$CONSUMER_PID" 2>/dev/null || true
+    fi
     if [[ "$REMOTE_CREATED" == 1 ]]; then
         "${COMPOSE[@]}" exec -T sshd sh -eu -c 'rm -rf -- "$1"' sh "$REMOTE_ROOT" >/dev/null 2>&1 || true
     fi
@@ -96,7 +100,7 @@ name = "opx-sdk-fixture-test"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
-opx-connect-sdk = { path = "$ROOT/sdk/rust/opx-connect-sdk" }
+opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "39d941d532a3b99c395f641c288ccf6d260a1b30" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde_json = "1"
 uuid = "1"
@@ -104,10 +108,22 @@ uuid = "1"
 EOF
 mkdir -p "$TEST_HOME/rust/src"
 cat > "$TEST_HOME/rust/src/main.rs" <<'RS'
-use opx_connect_sdk::{NewSyncProfile, OpxConnect, SyncApproval, SyncDirection, TransferOptions};
+use opx_connect_sdk::{NewSyncProfile, OpxConnect, SyncApproval, SyncDirection, TransferOptions, TransferProgress};
 use serde_json::{Value, json};
-use std::{env, fs};
+use std::{env, fs, io::Write, sync::{Arc, Mutex}};
 use uuid::Uuid;
+
+fn assert_progress(events: &[TransferProgress], total: u64) {
+    assert!(!events.is_empty(), "transfer emitted no progress events");
+    let mut previous = 0;
+    for event in events {
+        assert!(event.bytes_transferred >= previous, "progress bytes moved backwards");
+        assert!(event.bytes_transferred <= total, "progress exceeded the file size");
+        assert_eq!(event.total_bytes, Some(total), "progress reported an incorrect total");
+        previous = event.bytes_transferred;
+    }
+    assert_eq!(previous, total, "final progress did not reach the file size");
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -143,6 +159,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let downloaded_result = cloud.files().download_verified(&verified_path, &verified_download, TransferOptions::default()).await?;
     assert!(downloaded_result.verified);
     assert_eq!(fs::read(&source)?, fs::read(&verified_download)?);
+
+    let large_size = 1024u64 * 1024 * 1024;
+    let large_source = env::var("OPX_TEST_LARGE_FILE")?;
+    let mut large_file = fs::File::create(&large_source)?;
+    let mut chunk = vec![0u8; 1024 * 1024];
+    let chunk_len = chunk.len();
+    for chunk_index in 0..1024usize {
+        for (byte_index, byte) in chunk.iter_mut().enumerate() {
+            *byte = ((chunk_index * chunk_len + byte_index) % 251) as u8;
+        }
+        large_file.write_all(&chunk)?;
+    }
+    large_file.sync_all()?;
+    drop(large_file);
+
+    let large_remote = format!("{rust_dir}/one-gib.bin");
+    let upload_events = Arc::new(Mutex::new(Vec::new()));
+    let upload_events_capture = Arc::clone(&upload_events);
+    let upload_options = TransferOptions::default().with_progress(move |event| {
+        upload_events_capture.lock().unwrap().push(event);
+    });
+    let large_upload = cloud.files().upload_verified(&large_source, &large_remote, upload_options).await?;
+    assert!(large_upload.verified);
+    assert_eq!(large_upload.bytes_transferred, large_size);
+    assert_progress(&upload_events.lock().unwrap(), large_size);
+    let duplicate_upload = cloud.files().upload_verified(&large_source, &large_remote, TransferOptions::default()).await.unwrap_err();
+    assert_eq!(duplicate_upload.code, "REMOTE_FILE_ALREADY_EXISTS");
+
+    let large_download = env::var("OPX_TEST_LARGE_DOWNLOAD")?;
+    let download_events = Arc::new(Mutex::new(Vec::new()));
+    let download_events_capture = Arc::clone(&download_events);
+    let download_options = TransferOptions::default().with_progress(move |event| {
+        download_events_capture.lock().unwrap().push(event);
+    });
+    let large_download_result = cloud.files().download_verified(&large_remote, &large_download, download_options).await?;
+    assert!(large_download_result.verified);
+    assert_eq!(large_download_result.bytes_transferred, large_size);
+    assert_eq!(large_upload.sha256, large_download_result.sha256);
+    assert_progress(&download_events.lock().unwrap(), large_size);
+    let duplicate_download = cloud.files().download_verified(&large_remote, &large_download, TransferOptions::default()).await.unwrap_err();
+    assert_eq!(duplicate_download.code, "LOCAL_FILE_ALREADY_EXISTS");
+
     let cancel_source = env::var("OPX_TEST_CANCEL_FILE")?;
     fs::write(&cancel_source, vec![b'x'; 8 * 1024 * 1024])?;
     let transfer_options = TransferOptions::default();
@@ -152,6 +210,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let cancelled = cloud.files().upload_verified(&cancel_source, &format!("{rust_dir}/cancelled.bin"), transfer_options).await.unwrap_err();
     assert_eq!(cancelled.code, "TRANSFER_CANCELLED");
+
+    let large_cancel_upload = TransferOptions::default();
+    let cancel_upload_handle = large_cancel_upload.clone();
+    let large_cancel_upload = large_cancel_upload.with_progress(move |progress| {
+        if progress.bytes_transferred >= 64 * 1024 { cancel_upload_handle.cancel(); }
+    });
+    let cancelled_large_upload = cloud.files().upload_verified(&large_source, &format!("{rust_dir}/large-cancelled.bin"), large_cancel_upload).await.unwrap_err();
+    assert_eq!(cancelled_large_upload.code, "TRANSFER_CANCELLED");
+
+    let large_cancel_download = env::var("OPX_TEST_LARGE_CANCEL_DOWNLOAD")?;
+    let large_cancel_download_options = TransferOptions::default();
+    let cancel_download_handle = large_cancel_download_options.clone();
+    let large_cancel_download_options = large_cancel_download_options.with_progress(move |progress| {
+        if progress.bytes_transferred >= 64 * 1024 { cancel_download_handle.cancel(); }
+    });
+    let cancelled_large_download = cloud.files().download_verified(&large_remote, &large_cancel_download, large_cancel_download_options).await.unwrap_err();
+    assert_eq!(cancelled_large_download.code, "TRANSFER_CANCELLED");
+    assert!(!std::path::Path::new(&large_cancel_download).exists());
     assert!(!cloud.files().list(&rust_dir).await?.entries.iter().any(|entry| entry.name.starts_with(".opx-transfer-")));
     let error = cloud.files().mkdir(&rust_dir).await.unwrap_err();
     assert_eq!(error.code, "REMOTE_FILE_ALREADY_EXISTS");
@@ -223,12 +299,52 @@ RS
 
 REMOTE_CREATED=1
 printf 'TypeScript SDK fixture transfer 雪\n' > "$TEST_HOME/ts-source.txt"
-CARGO_HOME="$CARGO_HOME_DIR" RUSTUP_HOME="$RUSTUP_HOME_DIR" OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_LOCAL_FILE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD_FILE="$TEST_HOME/downloads/ts-download.txt" OPX_TEST_V2_DOWNLOAD_FILE="$TEST_HOME/downloads/rust-v2.txt" OPX_TEST_SCOPED_DOWNLOAD_FILE="$TEST_HOME/downloads/rust-scoped.txt" OPX_TEST_CANCEL_FILE="$TEST_HOME/cancel-source.bin" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$ROOT/sdk/typescript/dist/index.js" \
-HOME="$TEST_HOME" USERPROFILE="$TEST_HOME" cargo run --offline --manifest-path "$TEST_HOME/rust/Cargo.toml" --quiet
+PACKED_PACKAGE="$TEST_HOME/atia-studios-opx-connect-0.2.0.tgz"
+(cd "$ROOT/sdk/typescript" && npm pack --pack-destination "$TEST_HOME" >/dev/null)
+mkdir -p "$TEST_HOME/node-consumer"
+(cd "$TEST_HOME/node-consumer" && npm init --yes >/dev/null && npm install --ignore-scripts --no-audit "$PACKED_PACKAGE" >/dev/null)
+CARGO_HOME="$CARGO_HOME_DIR" RUSTUP_HOME="$RUSTUP_HOME_DIR" CARGO_TARGET_DIR="$ROOT/target/sdk-acceptance" HOME="$TEST_HOME" USERPROFILE="$TEST_HOME" cargo build --manifest-path "$TEST_HOME/rust/Cargo.toml" --quiet
+CARGO_HOME="$CARGO_HOME_DIR" RUSTUP_HOME="$RUSTUP_HOME_DIR" CARGO_TARGET_DIR="$ROOT/target/sdk-acceptance" OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_LOCAL_FILE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD_FILE="$TEST_HOME/downloads/ts-download.txt" OPX_TEST_V2_DOWNLOAD_FILE="$TEST_HOME/downloads/rust-v2.txt" OPX_TEST_SCOPED_DOWNLOAD_FILE="$TEST_HOME/downloads/rust-scoped.txt" OPX_TEST_CANCEL_FILE="$TEST_HOME/cancel-source.bin" OPX_TEST_LARGE_FILE="$TEST_HOME/large-source.bin" OPX_TEST_LARGE_DOWNLOAD="$TEST_HOME/downloads/large-download.bin" OPX_TEST_LARGE_CANCEL_DOWNLOAD="$TEST_HOME/downloads/large-cancelled.bin" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$TEST_HOME/node-consumer/node_modules/@atia-studios/opx-connect/dist/index.js" \
+HOME="$TEST_HOME" USERPROFILE="$TEST_HOME" "$ROOT/target/sdk-acceptance/debug/opx-sdk-fixture-test" > "$TEST_HOME/rust/run.log" 2>&1 &
+CONSUMER_PID=$!
+python3 - "$CONSUMER_PID" <<'PY' | tee "$TEST_HOME/rust/rss.txt"
+import os, subprocess, sys, time
+consumer = int(sys.argv[1])
+peak_consumer = peak_engine = 0
+sample_seconds = 0.02
+while True:
+    result = subprocess.run(["ps", "-axo", "pid=,ppid=,rss=,comm="], check=True, capture_output=True, text=True)
+    alive = False
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(None, 3)
+        if len(fields) != 4:
+            continue
+        pid, _, rss, command = fields
+        pid, rss = int(pid), int(rss)
+        name = os.path.basename(command)
+        if pid == consumer:
+            alive = True
+            peak_consumer = max(peak_consumer, rss)
+        if name == "opx-connect" or name.startswith("opx-connect "):
+            peak_engine = max(peak_engine, rss)
+    if not alive:
+        break
+    time.sleep(sample_seconds)
+print(f"Peak RSS (sampled every {sample_seconds:.2f}s via ps): Rust SDK consumer={peak_consumer} KiB; opx-connect engine process={peak_engine} KiB")
+if peak_consumer == 0 or peak_engine == 0:
+    raise SystemExit("could not sample both consumer and engine RSS")
+PY
+wait "$CONSUMER_PID"
+CONSUMER_PID=
+cat "$TEST_HOME/rust/run.log"
 cmp "$TEST_HOME/ts-source.txt" "$TEST_HOME/downloads/ts-download.txt"
+SOURCE_SHA=$(shasum -a 256 "$TEST_HOME/large-source.bin" | awk '{print $1}')
+DOWNLOAD_SHA=$(shasum -a 256 "$TEST_HOME/downloads/large-download.bin" | awk '{print $1}')
+test "$SOURCE_SHA" = "$DOWNLOAD_SHA"
+printf '1 GiB SHA-256 source/download match: %s\n' "$SOURCE_SHA"
 "${COMPOSE[@]}" exec -T sshd sh -eu -c 'ln -s /etc "$1/rust/symlink-escape"' sh "$REMOTE_ROOT"
 
-OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_SOURCE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD="$TEST_HOME/downloads/node-download.txt" OPX_TEST_V2_DOWNLOAD="$TEST_HOME/downloads/node-v2.txt" OPX_TEST_SCOPED_DOWNLOAD="$TEST_HOME/downloads/node-scoped.txt" OPX_TEST_CANCEL_FILE="$TEST_HOME/node-cancel.bin" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$ROOT/sdk/typescript/dist/index.js" \
+OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_SOURCE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD="$TEST_HOME/downloads/node-download.txt" OPX_TEST_V2_DOWNLOAD="$TEST_HOME/downloads/node-v2.txt" OPX_TEST_SCOPED_DOWNLOAD="$TEST_HOME/downloads/node-scoped.txt" OPX_TEST_CANCEL_FILE="$TEST_HOME/node-cancel.bin" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$TEST_HOME/node-consumer/node_modules/@atia-studios/opx-connect/dist/index.js" \
 HOME="$TEST_HOME" USERPROFILE="$TEST_HOME" node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';

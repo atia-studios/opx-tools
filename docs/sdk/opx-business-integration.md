@@ -2,9 +2,9 @@
 
 This quick guide is for a future trusted OPX Business application using application ID `com.opx.business`. The SDK is ready for local integration; it does not implement Business features or enforce third-party permissions.
 
-## Versioned dependencies
+## Versioned dependencies and engine compatibility
 
-Use the immutable Rust Git SHA and private TypeScript registry version for an independent consumer; do not use a checkout-relative dependency path.
+Use the immutable Rust Git SHA and private TypeScript registry version for an independent consumer; do not use a checkout-relative dependency path. The Rust v0.2 SDK is pinned to `39d941d532a3b99c395f641c288ccf6d260a1b30`, an immutable revision available from the public repository. The minimum engine source revision for v0.2 verified transfers and scoped storage is [`18f2443`](https://github.com/atia-studios/opx-tools/commit/18f2443) or a later compatible revision. The executable reports `0.1.0`, which is not sufficient to identify that feature floor; check its capabilities instead: file-access API v1 plus `transfer_api_version: 2`, `storage_scope_version: 1`, and `transfer_progress: true`. The SDK returns `OPX_UNSUPPORTED_CAPABILITY` when a v0.2 feature is unavailable.
 
 - **Rust application:** in the Business backend `Cargo.toml`, pin `opx-connect-sdk` to the full `git`/`rev` in [getting started](getting-started.md). In an async binary, include `tokio = { version = "1", features = ["macros", "rt-multi-thread"] }` and `uuid = "1"`; the JSON example below also uses `serde_json = "1"`.
 - **TypeScript / Node.js:** configure access to `https://npm.pkg.github.com` and install `@atia-studios/opx-connect@0.2.0`. Node.js is required; this is not a browser SDK. See [release and owner setup](releasing.md) for private package access and authentication.

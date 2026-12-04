@@ -81,7 +81,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "opx-connect-sdk"
 version = "0.2.0"
-source = "git+https://github.com/atia-studios/opx-tools.git?rev=9d90b4aaf5589b38cbbd9a1c99a38f8824f7f4fb#9d90b4aaf5589b38cbbd9a1c99a38f8824f7f4fb"
+source = "git+https://github.com/atia-studios/opx-tools.git?rev=39d941d532a3b99c395f641c288ccf6d260a1b30#39d941d532a3b99c395f641c288ccf6d260a1b30"
 dependencies = [
  "serde",
  "serde_json",

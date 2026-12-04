@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "9d90b4aaf5589b38cbbd9a1c99a38f8824f7f4fb" }
+opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "39d941d532a3b99c395f641c288ccf6d260a1b30" }
 serde_json = "1"
 uuid = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

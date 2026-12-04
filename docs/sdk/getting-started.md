@@ -2,13 +2,15 @@
 
 OPX Connect is the locally installed infrastructure application that owns registered servers, SSH identity references, strict host trust, direct SFTP operations, persistent connections and folder synchronization. The v0.2 SDK remains a typed wrapper over the version-1 JSON CLI and adds a separately advertised transfer API v2. It does not open a second SSH engine or copy the registry. Existing v0.1 APIs remain available; v0.2-only methods fail with `OPX_UNSUPPORTED_CAPABILITY` when used with an older engine.
 
+For v0.2 verified transfers and scoped storage, the minimum engine source revision is [`18f2443`](https://github.com/atia-studios/opx-tools/commit/18f2443), or a later compatible revision. The engine executable still reports version `0.1.0`, so that version string alone is not a compatibility test. Require file-access API v1 and the advertised `transfer_api_version: 2`, `storage_scope_version: 1`, and `transfer_progress: true` capabilities. The SDK negotiates these capabilities before invoking v0.2-only operations.
+
 ## Rust
 
 Pin the Rust crate to a reviewed full Git commit SHA in the consuming application's manifest. The example below is the current scaffold revision; update it only to another reviewed immutable commit:
 
 ```toml
 [dependencies]
-opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "9d90b4aaf5589b38cbbd9a1c99a38f8824f7f4fb" }
+opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "39d941d532a3b99c395f641c288ccf6d260a1b30" }
 ```
 
 Run discovery from an async context (Tokio `rt` is sufficient for the core SDK):

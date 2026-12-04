@@ -39,7 +39,7 @@ Authenticate using an owner-approved credential that has `read:packages`; follow
 Rust example dependency:
 
 ```toml
-opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "9d90b4aaf5589b38cbbd9a1c99a38f8824f7f4fb" }
+opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "39d941d532a3b99c395f641c288ccf6d260a1b30" }
 ```
 
-That SHA identifies the repository revision available when this scaffold was prepared. After owner review and a later release commit, copy that release commit's full SHA into consumer manifests. No branch or tag is used as a resolution target.
+This full SHA is currently available from the actual remote repository and is used by the independent example consumer. After owner review of a later release commit, update consumer manifests to that reviewed full SHA. No branch or tag is used as a resolution target.
