@@ -1,0 +1,1397 @@
+use fs2::FileExt;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    env, fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::task;
+use uuid::Uuid;
+
+const SCHEMA_VERSION: u64 = 1;
+const STDOUT_LIMIT: usize = 24 * 1024 * 1024;
+const STDERR_LIMIT: usize = 64 * 1024;
+const JSON_FILE_LIMIT: usize = 1024 * 1024;
+const APP_STORAGE_LIMIT: u64 = 1024 * 1024;
+static STORAGE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpxError {
+    pub code: String,
+    pub message: String,
+}
+impl OpxError {
+    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+impl std::fmt::Display for OpxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for OpxError {}
+pub type Result<T> = std::result::Result<T, OpxError>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Capabilities {
+    pub protocol_version: Option<u64>,
+    pub file_access: Option<FileCapabilities>,
+    pub synchronization: Option<Value>,
+    #[serde(flatten)]
+    pub additional: serde_json::Map<String, Value>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FileCapabilities {
+    pub available: bool,
+    pub api_version: u64,
+    pub operations: Vec<String>,
+    #[serde(flatten)]
+    pub additional: serde_json::Map<String, Value>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SystemInfo {
+    pub version: String,
+    pub capabilities: Capabilities,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Server {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(flatten)]
+    pub additional: serde_json::Map<String, Value>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DirectoryListing {
+    pub server_id: String,
+    pub path: String,
+    pub connection_mode: String,
+    pub entries: Vec<RemoteEntry>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub path: String,
+    #[serde(rename = "type")]
+    pub entry_type: String,
+    pub size_bytes: Option<u64>,
+    pub modified_at: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServerBinding {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct OpxConnect {
+    binary: Arc<PathBuf>,
+    version: Arc<String>,
+    capabilities: Arc<Capabilities>,
+}
+
+impl OpxConnect {
+    pub async fn discover() -> Result<Self> {
+        task::spawn_blocking(|| Self::discover_sync(None))
+            .await
+            .map_err(|_| {
+                OpxError::new("SDK_WORKER_FAILED", "OPX Connect discovery worker failed.")
+            })?
+    }
+    pub async fn from_path(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        task::spawn_blocking(move || Self::discover_sync(Some(path)))
+            .await
+            .map_err(|_| {
+                OpxError::new("SDK_WORKER_FAILED", "OPX Connect validation worker failed.")
+            })?
+    }
+    fn discover_sync(explicit: Option<PathBuf>) -> Result<Self> {
+        if let Some(path) = explicit {
+            if !path.is_absolute() { return Err(OpxError::new("OPX_CONNECT_INVALID_PATH", "An explicit OPX Connect path must be absolute.")); }
+            let resolved = path.canonicalize().map_err(|_| {
+                OpxError::new(
+                    "OPX_CONNECT_NOT_INSTALLED",
+                    "The explicitly selected OPX Connect executable could not be found.",
+                )
+            })?;
+            return Self::validate(resolved);
+        }
+        let candidates = executable_candidates();
+        let mut last_error = None;
+        for path in candidates {
+            let Ok(resolved) = path.canonicalize() else {
+                continue;
+            };
+            if !safe_executable(&resolved) {
+                continue;
+            }
+            match Self::validate(resolved) {
+                Ok(client) => return Ok(client),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| OpxError::new("OPX_CONNECT_NOT_INSTALLED", "OPX Connect was not found in its documented installation location or a safe PATH entry. Install it using the OPX Connect installer.")))
+    }
+    fn validate(binary: PathBuf) -> Result<Self> {
+        let output = run_process(&binary, &["--version"], Duration::from_secs(5))?;
+        if !output.status.success() {
+            return Err(OpxError::new(
+                "OPX_CONNECT_INVALID",
+                "The selected executable did not report an OPX Connect version.",
+            ));
+        }
+        let version_text = String::from_utf8(output.stdout).map_err(|_| {
+            OpxError::new(
+                "OPX_CONNECT_INVALID",
+                "OPX Connect returned a non-UTF-8 version.",
+            )
+        })?;
+        let version = version_text
+            .trim()
+            .strip_prefix("opx-connect ")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                OpxError::new(
+                    "OPX_CONNECT_INVALID",
+                    "The selected executable is not OPX Connect.",
+                )
+            })?
+            .to_owned();
+        let data = run_json_with_timeout(
+            &binary,
+            "capabilities",
+            &["capabilities".into(), "--json".into()],
+            Duration::from_secs(5),
+        )?;
+        let capabilities: Capabilities = serde_json::from_value(data).map_err(|_| {
+            OpxError::new(
+                "OPX_INVALID_RESPONSE",
+                "OPX Connect returned incomplete capability data.",
+            )
+        })?;
+        if let Some(files) = &capabilities.file_access {
+            if files.available
+                && (files.api_version != 1
+                    || !["list", "stat", "read", "upload", "download", "mkdir"]
+                        .iter()
+                        .all(|required| {
+                            files
+                                .operations
+                                .iter()
+                                .any(|operation| operation == required)
+                        }))
+            {
+                return Err(OpxError::new(
+                    "OPX_CONNECT_INCOMPATIBLE",
+                    "This SDK requires file-access API version 1 with list, stat, read, upload, download and mkdir support.",
+                ));
+            }
+        }
+        if capabilities.synchronization.as_ref().is_some_and(|sync| {
+            sync.get("available").and_then(Value::as_bool) == Some(true)
+                && sync.get("api_version").and_then(Value::as_u64) != Some(1)
+        }) {
+            return Err(OpxError::new(
+                "OPX_CONNECT_INCOMPATIBLE",
+                "This SDK supports synchronization API version 1 only.",
+            ));
+        }
+        Ok(Self {
+            binary: Arc::new(binary),
+            version: Arc::new(version),
+            capabilities: Arc::new(capabilities),
+        })
+    }
+    pub fn executable_path(&self) -> &Path {
+        self.binary.as_path()
+    }
+    pub fn system(&self) -> SystemApi {
+        SystemApi {
+            client: self.clone(),
+        }
+    }
+    pub async fn servers(&self) -> Result<Vec<Server>> {
+        let data = self
+            .request(vec!["list".into(), "--json".into()], "list")
+            .await?;
+        serde_json::from_value(
+            data.get("servers")
+                .cloned()
+                .ok_or_else(|| invalid_response("registered servers"))?,
+        )
+        .map_err(|_| invalid_response("registered servers"))
+    }
+    pub fn server(&self, server_id: Uuid) -> ServerApi {
+        ServerApi {
+            client: self.clone(),
+            id: server_id.to_string(),
+        }
+    }
+    pub fn sync(&self) -> SyncApi {
+        SyncApi {
+            client: self.clone(),
+        }
+    }
+    pub fn storage(&self) -> StorageApi {
+        StorageApi {
+            client: self.clone(),
+        }
+    }
+    async fn request(&self, args: Vec<String>, command: &'static str) -> Result<Value> {
+        let binary = self.binary.as_ref().clone();
+        task::spawn_blocking(move || run_json(&binary, command, &args))
+            .await
+            .map_err(|_| OpxError::new("SDK_WORKER_FAILED", "OPX Connect request worker failed."))?
+    }
+    async fn typed<T: DeserializeOwned>(
+        &self,
+        args: Vec<String>,
+        command: &'static str,
+    ) -> Result<T> {
+        let data = self.request(args, command).await?;
+        serde_json::from_value(data).map_err(|_| invalid_response("command data"))
+    }
+}
+
+pub struct SystemApi {
+    client: OpxConnect,
+}
+impl SystemApi {
+    pub async fn info(&self) -> Result<SystemInfo> {
+        Ok(SystemInfo {
+            version: (*self.client.version).clone(),
+            capabilities: (*self.client.capabilities).clone(),
+        })
+    }
+    pub async fn version(&self) -> Result<String> {
+        Ok(self.info().await?.version)
+    }
+    pub async fn capabilities(&self) -> Result<Capabilities> {
+        Ok((*self.client.capabilities).clone())
+    }
+    pub async fn manager_status(&self) -> Result<Value> {
+        match self
+            .client
+            .request(
+                vec!["daemon".into(), "status".into(), "--json".into()],
+                "daemon status",
+            )
+            .await
+        {
+            Ok(status) => Ok(status),
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "MANAGER_NOT_RUNNING" | "IPC_CONNECTION_FAILED"
+                ) =>
+            {
+                Ok(
+                    serde_json::json!({"manager":{"available":false,"state":"stopped","paused":false},"servers":[]}),
+                )
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub struct ServerApi {
+    client: OpxConnect,
+    id: String,
+}
+impl ServerApi {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub async fn info(&self) -> Result<Value> {
+        self.client
+            .request(vec![self.id.clone(), "--json".into()], "info")
+            .await
+    }
+    pub fn connection(&self) -> ConnectionApi {
+        ConnectionApi {
+            client: self.client.clone(),
+            id: self.id.clone(),
+        }
+    }
+    pub fn files(&self) -> FilesApi {
+        FilesApi {
+            client: self.client.clone(),
+            id: self.id.clone(),
+        }
+    }
+}
+pub struct ConnectionApi {
+    client: OpxConnect,
+    id: String,
+}
+impl ConnectionApi {
+    pub async fn status(&self) -> Result<Value> {
+        self.client.system().manager_status().await
+    }
+    async fn control(&self, op: &'static str) -> Result<Value> {
+        self.client
+            .request(vec![op.into(), self.id.clone(), "--json".into()], op)
+            .await
+    }
+    pub async fn connect(&self) -> Result<Value> {
+        self.control("connect").await
+    }
+    pub async fn disconnect(&self) -> Result<Value> {
+        self.control("disconnect").await
+    }
+    pub async fn reconnect(&self) -> Result<Value> {
+        self.control("reconnect").await
+    }
+    pub async fn test_fresh_authentication(&self) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "test".into(),
+                    self.id.clone(),
+                    "--fresh".into(),
+                    "--json".into(),
+                ],
+                "test",
+            )
+            .await
+    }
+}
+pub struct FilesApi {
+    client: OpxConnect,
+    id: String,
+}
+impl FilesApi {
+    fn args(&self, operation: &str, path: &str) -> Vec<String> {
+        vec![
+            "files".into(),
+            operation.into(),
+            self.id.clone(),
+            path.into(),
+            "--json".into(),
+        ]
+    }
+    pub async fn list(&self, path: &str) -> Result<DirectoryListing> {
+        self.client
+            .typed(self.args("list", path), "files list")
+            .await
+    }
+    pub async fn stat(&self, path: &str) -> Result<Value> {
+        self.client
+            .request(self.args("stat", path), "files stat")
+            .await
+    }
+    pub async fn read_text(&self, path: &str) -> Result<Value> {
+        self.client
+            .request(self.args("read", path), "files read")
+            .await
+    }
+    pub async fn mkdir(&self, path: &str) -> Result<Value> {
+        self.client
+            .request(self.args("mkdir", path), "files mkdir")
+            .await
+    }
+    pub async fn upload(&self, local: impl AsRef<Path>, remote: &str) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "files".into(),
+                    "upload".into(),
+                    self.id.clone(),
+                    local_path_argument(local.as_ref())?,
+                    remote.into(),
+                    "--json".into(),
+                ],
+                "files upload",
+            )
+            .await
+    }
+    pub async fn upload_overwrite(&self, local: impl AsRef<Path>, remote: &str) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "files".into(),
+                    "upload".into(),
+                    self.id.clone(),
+                    local_path_argument(local.as_ref())?,
+                    remote.into(),
+                    "--overwrite".into(),
+                    "--json".into(),
+                ],
+                "files upload",
+            )
+            .await
+    }
+    pub async fn download(&self, remote: &str, local: impl AsRef<Path>) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "files".into(),
+                    "download".into(),
+                    self.id.clone(),
+                    remote.into(),
+                    local_path_argument(local.as_ref())?,
+                    "--json".into(),
+                ],
+                "files download",
+            )
+            .await
+    }
+    pub async fn download_overwrite(&self, remote: &str, local: impl AsRef<Path>) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "files".into(),
+                    "download".into(),
+                    self.id.clone(),
+                    remote.into(),
+                    local_path_argument(local.as_ref())?,
+                    "--overwrite".into(),
+                    "--json".into(),
+                ],
+                "files download",
+            )
+            .await
+    }
+}
+
+pub struct SyncApi {
+    client: OpxConnect,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct SyncPlan {
+    pub id: Uuid,
+    pub plan_token: String,
+    pub plan: Value,
+    #[serde(flatten)]
+    pub additional: serde_json::Map<String, Value>,
+}
+#[derive(Clone, Debug)]
+pub struct SyncApproval {
+    profile_id: String,
+    reviewed_plan_token: String,
+}
+impl SyncApproval {
+    pub fn from_reviewed_plan(plan: &SyncPlan) -> Self {
+        Self {
+            profile_id: plan.id.to_string(),
+            reviewed_plan_token: plan.plan_token.clone(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub enum SyncDirection {
+    Bidirectional,
+    LocalToRemote,
+    RemoteToLocal,
+}
+impl SyncDirection {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Bidirectional => "bidirectional",
+            Self::LocalToRemote => "local_to_remote",
+            Self::RemoteToLocal => "remote_to_local",
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct NewSyncProfile {
+    pub server_id: Uuid,
+    pub name: String,
+    pub local_path: PathBuf,
+    pub remote_path: String,
+    pub direction: SyncDirection,
+}
+impl SyncApi {
+    pub async fn list(&self) -> Result<Value> {
+        self.client
+            .request(
+                vec!["sync".into(), "list".into(), "--json".into()],
+                "sync list",
+            )
+            .await
+    }
+    pub async fn create(&self, profile: NewSyncProfile) -> Result<Value> {
+        let local_path = profile
+            .local_path
+            .to_str()
+            .ok_or_else(|| {
+                OpxError::new(
+                    "LOCAL_PATH_INVALID",
+                    "The local synchronization path must be representable as UTF-8.",
+                )
+            })?
+            .to_owned();
+        let direction = profile.direction.as_str().to_owned();
+        self.client
+            .request(
+                vec![
+                    "sync".into(),
+                    "add".into(),
+                    profile.server_id.to_string(),
+                    "--name".into(),
+                    profile.name,
+                    "--local".into(),
+                    local_path,
+                    "--remote".into(),
+                    profile.remote_path,
+                    "--direction".into(),
+                    direction,
+                    "--json".into(),
+                ],
+                "sync add",
+            )
+            .await
+    }
+    pub async fn plan(&self, id: &str) -> Result<SyncPlan> {
+        self.client
+            .typed(
+                vec!["sync".into(), "plan".into(), id.into(), "--json".into()],
+                "sync plan",
+            )
+            .await
+    }
+    pub async fn approve(&self, approval: SyncApproval, enable: bool) -> Result<Value> {
+        let client = self.client.clone();
+        let id = approval.profile_id.clone();
+        let plan = self.plan(&id).await?;
+        if plan.plan_token != approval.reviewed_plan_token {
+            return Err(OpxError::new(
+                "SYNC_PLAN_CHANGED",
+                "The synchronization plan changed after review. Review the latest plan before approving.",
+            ));
+        }
+        let mut args = vec!["sync".into(), "initialize".into(), id, "--confirm".into()];
+        if enable {
+            args.push("--enable".into());
+        }
+        args.push("--json".into());
+        client.request(args, "sync initialize").await
+    }
+    pub async fn status(&self, id: &str) -> Result<Value> {
+        self.profile_command("status", id, "sync status").await
+    }
+    pub async fn run(&self, id: &str) -> Result<Value> {
+        self.profile_command("run", id, "sync run").await
+    }
+    pub async fn pause(&self, id: &str) -> Result<Value> {
+        self.profile_command("pause", id, "sync pause").await
+    }
+    pub async fn resume(&self, id: &str) -> Result<Value> {
+        self.profile_command("resume", id, "sync resume").await
+    }
+    pub async fn remove(&self, id: &str) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "sync".into(),
+                    "remove".into(),
+                    id.into(),
+                    "--confirm".into(),
+                    "--json".into(),
+                ],
+                "sync remove",
+            )
+            .await
+    }
+    async fn profile_command(
+        &self,
+        operation: &str,
+        id: &str,
+        command: &'static str,
+    ) -> Result<Value> {
+        self.client
+            .request(
+                vec!["sync".into(), operation.into(), id.into(), "--json".into()],
+                command,
+            )
+            .await
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StorageBinding {
+    pub app_id: String,
+    pub server_id: Uuid,
+    pub remote_root: String,
+    pub created_at: u64,
+    pub schema_version: u32,
+}
+pub struct StorageApi {
+    client: OpxConnect,
+}
+pub struct AppStorage {
+    client: OpxConnect,
+    binding: StorageBinding,
+}
+impl StorageApi {
+    pub async fn open(
+        &self,
+        app_id: &str,
+        server_id: Uuid,
+        approved_remote_root: Option<&str>,
+    ) -> Result<AppStorage> {
+        validate_app_id(app_id)?;
+        if !self
+            .client
+            .servers()
+            .await?
+            .iter()
+            .any(|server| server.id == server_id)
+        {
+            return Err(OpxError::new(
+                "SERVER_NOT_FOUND",
+                "The selected server is not currently registered in OPX Connect.",
+            ));
+        }
+        let id = app_id.to_owned();
+        let root = approved_remote_root.map(str::to_owned);
+        let binding = task::spawn_blocking(move || open_binding(&id, server_id, root.as_deref()))
+            .await
+            .map_err(|_| {
+                OpxError::new("SDK_WORKER_FAILED", "Application-storage worker failed.")
+            })??;
+        Ok(AppStorage {
+            client: self.client.clone(),
+            binding,
+        })
+    }
+}
+impl AppStorage {
+    pub fn binding(&self) -> &StorageBinding {
+        &self.binding
+    }
+    fn remote(&self, relative: &str) -> Result<String> {
+        validate_relative_path(relative)?;
+        Ok(if relative == "." {
+            self.binding.remote_root.clone()
+        } else {
+            format!(
+                "{}/{}",
+                self.binding.remote_root.trim_end_matches('/'),
+                relative
+            )
+        })
+    }
+    pub async fn list(&self, relative: &str) -> Result<DirectoryListing> {
+        self.client
+            .server(self.binding.server_id)
+            .files()
+            .list(&self.remote(relative)?)
+            .await
+    }
+    pub async fn mkdir(&self, relative: &str) -> Result<Value> {
+        self.client
+            .server(self.binding.server_id)
+            .files()
+            .mkdir(&self.remote(relative)?)
+            .await
+    }
+    pub async fn upload(&self, local: impl AsRef<Path>, relative: &str) -> Result<Value> {
+        self.client
+            .server(self.binding.server_id)
+            .files()
+            .upload(local, &self.remote(relative)?)
+            .await
+    }
+    pub async fn download(&self, relative: &str, local: impl AsRef<Path>) -> Result<Value> {
+        self.client
+            .server(self.binding.server_id)
+            .files()
+            .download(&self.remote(relative)?, local)
+            .await
+    }
+    pub async fn read_json<T: DeserializeOwned>(&self, relative: &str) -> Result<T> {
+        let value = self
+            .client
+            .server(self.binding.server_id)
+            .files()
+            .read_text(&self.remote(relative)?)
+            .await?;
+        let content = value
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_response("text file content"))?;
+        if content.len() > JSON_FILE_LIMIT {
+            return Err(OpxError::new(
+                "APP_STORAGE_JSON_TOO_LARGE",
+                "Application JSON records are limited to 1 MiB.",
+            ));
+        }
+        serde_json::from_str(content).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_JSON_INVALID",
+                "The remote application record is not valid JSON.",
+            )
+        })
+    }
+    pub async fn create_json<T: Serialize>(&self, relative: &str, value: &T) -> Result<Value> {
+        let json = serde_json::to_vec(value).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_JSON_INVALID",
+                "The application record could not be serialized as JSON.",
+            )
+        })?;
+        if json.len() > JSON_FILE_LIMIT {
+            return Err(OpxError::new(
+                "APP_STORAGE_JSON_TOO_LARGE",
+                "Application JSON records are limited to 1 MiB.",
+            ));
+        }
+        let path = self.remote(relative)?;
+        let local = temporary_json(&json)?;
+        let result = self
+            .client
+            .server(self.binding.server_id)
+            .files()
+            .upload(&local, &path)
+            .await;
+        let _ = fs::remove_file(local);
+        result
+    }
+    pub async fn replace_json<T: Serialize>(&self, _relative: &str, _value: &T) -> Result<Value> {
+        Err(OpxError::new(
+            "APP_STORAGE_SAFE_REPLACE_UNAVAILABLE",
+            "Safe staged remote replacement is not exposed by this OPX Connect CLI version; the existing JSON record was not overwritten.",
+        ))
+    }
+}
+
+fn temporary_json(bytes: &[u8]) -> Result<PathBuf> {
+    let base = env::temp_dir();
+    let path = base.join(format!("opx-sdk-record-{}.json", Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|_| {
+        OpxError::new(
+            "APP_STORAGE_LOCAL_IO",
+            "Could not prepare an application JSON record.",
+        )
+    })?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_LOCAL_IO",
+                "Could not write an application JSON record.",
+            )
+        })?;
+    Ok(path)
+}
+fn validate_app_id(id: &str) -> Result<()> {
+    let valid = id.len() <= 255
+        && id.split('.').count() >= 2
+        && id.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(OpxError::new(
+            "APP_STORAGE_APP_ID_INVALID",
+            "Application identifiers must be reverse-domain-style lowercase ASCII identifiers.",
+        ))
+    }
+}
+fn valid_storage_root(path: &str) -> bool {
+    if path.is_empty() || path.as_bytes().contains(&0) {
+        return false;
+    }
+    if path == "." || path == "/" {
+        return true;
+    }
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    !relative.ends_with('/')
+        && relative
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+pub fn validate_relative_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.as_bytes().contains(&0)
+        || path.contains('\\')
+        || (path != "."
+            && path
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".."))
+    {
+        return Err(OpxError::new(
+            "APP_STORAGE_PATH_INVALID",
+            "Application-storage paths must be unambiguous relative POSIX paths without traversal.",
+        ));
+    }
+    Ok(())
+}
+fn open_binding(app_id: &str, server_id: Uuid, root: Option<&str>) -> Result<StorageBinding> {
+    validate_app_id(app_id)?;
+    if root.is_none() {
+        let existing_path = config_file_path()?;
+        match fs::symlink_metadata(existing_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(OpxError::new(
+                    "APP_STORAGE_APPROVAL_REQUIRED",
+                    "Select and approve a remote OPX storage root before creating this application's binding.",
+                ));
+            }
+            Err(_) => {
+                return Err(OpxError::new(
+                    "APP_STORAGE_CONFIG_INVALID",
+                    "Could not inspect application storage bindings.",
+                ));
+            }
+        }
+    }
+    let approved_root = match root {
+        Some(value) => {
+            if !valid_storage_root(value) {
+                return Err(OpxError::new(
+                    "APP_STORAGE_ROOT_INVALID",
+                    "The approved remote storage root is invalid or ambiguous.",
+                ));
+            }
+            value.to_owned()
+        }
+        None => String::new(),
+    };
+    let path = config_file()?;
+    let _guard = STORAGE_LOCK.lock().map_err(|_| {
+        OpxError::new(
+            "APP_STORAGE_LOCK_FAILED",
+            "Application storage configuration is unavailable.",
+        )
+    })?;
+    let _file_lock = lock_binding_file(&path)?;
+    let path_exists = match fs::symlink_metadata(&path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(OpxError::new("APP_STORAGE_CONFIG_INVALID", "Application storage configuration could not be inspected.")),
+    };
+    let mut entries: Vec<StorageBinding> = if path_exists {
+        let meta = fs::symlink_metadata(&path).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_INVALID",
+                "Application storage configuration could not be inspected.",
+            )
+        })?;
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > APP_STORAGE_LIMIT {
+            return Err(OpxError::new(
+                "APP_STORAGE_CONFIG_INVALID",
+                "Application storage configuration is not a bounded regular file.",
+            ));
+        }
+        let data: Value = serde_json::from_slice(&fs::read(&path).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_INVALID",
+                "Application storage configuration could not be read.",
+            )
+        })?)
+        .map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_INVALID",
+                "Application storage configuration is invalid.",
+            )
+        })?;
+        if data.get("schema_version").and_then(Value::as_u64) != Some(1) {
+            return Err(OpxError::new(
+                "APP_STORAGE_CONFIG_VERSION",
+                "Application storage configuration uses an unsupported schema version.",
+            ));
+        }
+        serde_json::from_value(data.get("bindings").cloned().unwrap_or(Value::Null)).map_err(
+            |_| {
+                OpxError::new(
+                    "APP_STORAGE_CONFIG_INVALID",
+                    "Application storage bindings are invalid.",
+                )
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut app_ids = HashSet::new();
+    for entry in &entries {
+        if entry.schema_version != 1 || validate_app_id(&entry.app_id).is_err() || !valid_storage_root(&entry.remote_root) || !app_ids.insert(entry.app_id.as_str()) {
+            return Err(OpxError::new("APP_STORAGE_CONFIG_INVALID", "Application storage bindings contain invalid or duplicate entries."));
+        }
+    }
+    if let Some(existing) = entries.iter().find(|entry| entry.app_id == app_id) {
+        if existing.server_id != server_id {
+            return Err(OpxError::new(
+                "APP_STORAGE_BINDING_SERVER_MISMATCH",
+                "This application is already bound to a different server; explicitly review and change its binding.",
+            ));
+        }
+        if let Some(_) = root {
+            if existing.remote_root != approved_root {
+                return Err(OpxError::new(
+                    "APP_STORAGE_BINDING_ROOT_MISMATCH",
+                    "This application already has a different approved storage root.",
+                ));
+            }
+        }
+        return Ok(existing.clone());
+    }
+    if root.is_none() {
+        return Err(OpxError::new(
+            "APP_STORAGE_APPROVAL_REQUIRED",
+            "Select and approve a remote OPX storage root before creating this application's binding.",
+        ));
+    }
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let binding = StorageBinding {
+        app_id: app_id.into(),
+        server_id,
+        remote_root: approved_root,
+        created_at,
+        schema_version: 1,
+    };
+    entries.push(binding.clone());
+    write_bindings(&path, &entries)?;
+    Ok(binding)
+}
+fn config_file_path() -> Result<PathBuf> {
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .ok_or_else(|| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_UNAVAILABLE",
+                "Could not locate the current user's OPX configuration directory.",
+            )
+        })?;
+    Ok(PathBuf::from(home).join(".opx/config/application-storage.json"))
+}
+fn config_file() -> Result<PathBuf> {
+    let path = config_file_path()?;
+    let opx_directory = path.parent().and_then(Path::parent).ok_or_else(|| {
+        OpxError::new(
+            "APP_STORAGE_CONFIG_UNAVAILABLE",
+            "The OPX application-storage configuration path is invalid.",
+        )
+    })?;
+    let directory = path.parent().ok_or_else(|| {
+        OpxError::new(
+            "APP_STORAGE_CONFIG_UNAVAILABLE",
+            "The OPX application-storage configuration path is invalid.",
+        )
+    })?;
+    ensure_private_directory(opx_directory)?;
+    ensure_private_directory(directory)?;
+    Ok(path)
+}
+fn lock_binding_file(path: &Path) -> Result<fs::File> {
+    let lock_path = path.with_extension("lock");
+    if matches!(fs::symlink_metadata(&lock_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&lock_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => {
+                return Err(OpxError::new(
+                    "APP_STORAGE_LOCK_FAILED",
+                    "Could not create the application storage lock.",
+                ));
+            }
+        }
+    }
+    let metadata = fs::symlink_metadata(&lock_path).map_err(|_| {
+        OpxError::new(
+            "APP_STORAGE_LOCK_FAILED",
+            "Could not inspect the application storage lock.",
+        )
+    })?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(OpxError::new(
+            "APP_STORAGE_LOCK_FAILED",
+            "The application storage lock is not a regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != unsafe { geteuid() } {
+            return Err(OpxError::new(
+                "APP_STORAGE_LOCK_FAILED",
+                "The application storage lock is not owned by the current user.",
+            ));
+        }
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_LOCK_FAILED",
+                "Could not secure the application storage lock.",
+            )
+        })?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_LOCK_FAILED",
+                "Could not open the application storage lock.",
+            )
+        })?;
+    FileExt::lock_exclusive(&file).map_err(|_| {
+        OpxError::new(
+            "APP_STORAGE_LOCK_FAILED",
+            "Could not acquire the application storage lock.",
+        )
+    })?;
+    Ok(file)
+}
+fn ensure_private_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(OpxError::new(
+                "APP_STORAGE_CONFIG_UNAVAILABLE",
+                "The OPX application-storage directory is not a normal directory.",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_dir(path)
+            .map_err(|_| {
+                OpxError::new(
+                    "APP_STORAGE_CONFIG_UNAVAILABLE",
+                    "Could not create the OPX application-storage configuration directory.",
+                )
+            })?,
+        Err(_) => {
+            return Err(OpxError::new(
+                "APP_STORAGE_CONFIG_UNAVAILABLE",
+                "Could not inspect the OPX application-storage configuration directory.",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = fs::symlink_metadata(path).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_UNAVAILABLE",
+                "Could not inspect the OPX application-storage configuration directory.",
+            )
+        })?;
+        if metadata.uid() != unsafe { geteuid() } {
+            return Err(OpxError::new(
+                "APP_STORAGE_CONFIG_UNAVAILABLE",
+                "The OPX application-storage directory is not owned by the current user.",
+            ));
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_UNAVAILABLE",
+                "Could not secure the OPX application-storage configuration directory.",
+            )
+        })?;
+    }
+    Ok(())
+}
+fn write_bindings(path: &Path, bindings: &[StorageBinding]) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        OpxError::new(
+            "APP_STORAGE_CONFIG_UNAVAILABLE",
+            "The OPX configuration path is invalid.",
+        )
+    })?;
+    let temporary = parent.join(format!(".application-storage-{}.tmp", Uuid::new_v4()));
+    let bytes =
+        serde_json::to_vec_pretty(&serde_json::json!({"schema_version":1,"bindings":bindings}))
+            .map_err(|_| {
+                OpxError::new(
+                    "APP_STORAGE_CONFIG_INVALID",
+                    "Application storage bindings could not be serialized.",
+                )
+            })?;
+    if bytes.len() > APP_STORAGE_LIMIT { return Err(OpxError::new("APP_STORAGE_CONFIG_INVALID", "Application storage configuration exceeds its size limit.")); }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).map_err(|_| {
+        OpxError::new(
+            "APP_STORAGE_CONFIG_WRITE_FAILED",
+            "Could not create an application storage configuration update.",
+        )
+    })?;
+    let written = file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| {
+        OpxError::new(
+            "APP_STORAGE_CONFIG_WRITE_FAILED",
+            "Could not save application storage bindings.",
+        )
+    });
+    drop(file);
+    written?;
+    #[cfg(unix)]
+    if path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| OpxError::new("APP_STORAGE_CONFIG_WRITE_FAILED", "Could not secure application storage configuration permissions."))?;
+    }
+    fs::rename(&temporary, path).map_err(|_| {
+        let _ = fs::remove_file(&temporary);
+        OpxError::new(
+            "APP_STORAGE_CONFIG_WRITE_FAILED",
+            "Could not finalize application storage bindings.",
+        )
+    })
+}
+
+struct ProcessOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    exceeded: bool,
+}
+fn drain<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut exceeded = false;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let keep = limit.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&buffer[..n.min(keep)]);
+                exceeded |= n > keep;
+            }
+        }
+    }
+    (bytes, exceeded)
+}
+fn run_process(binary: &Path, args: &[&str], timeout: Duration) -> Result<ProcessOutput> {
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            OpxError::new(
+                "OPX_CONNECT_CANNOT_RUN",
+                "OPX Connect could not be started. Check the selected executable and permissions.",
+            )
+        })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        OpxError::new("OPX_PROCESS_ERROR", "Could not capture OPX Connect output.")
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        OpxError::new(
+            "OPX_PROCESS_ERROR",
+            "Could not capture OPX Connect diagnostics.",
+        )
+    })?;
+    let out_thread = thread::spawn(move || drain(stdout, STDOUT_LIMIT));
+    let err_thread = thread::spawn(move || drain(stderr, STDERR_LIMIT));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| OpxError::new("OPX_PROCESS_ERROR", "Could not wait for OPX Connect."))?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(OpxError::new(
+                "OPX_CONNECT_TIMEOUT",
+                "OPX Connect did not respond within the allowed time.",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let (stdout, out_exceeded) = out_thread.join().map_err(|_| {
+        OpxError::new(
+            "OPX_PROCESS_ERROR",
+            "OPX Connect output reader stopped unexpectedly.",
+        )
+    })?;
+    let (_, err_exceeded) = err_thread.join().map_err(|_| {
+        OpxError::new(
+            "OPX_PROCESS_ERROR",
+            "OPX Connect diagnostics reader stopped unexpectedly.",
+        )
+    })?;
+    Ok(ProcessOutput {
+        status,
+        stdout,
+        exceeded: out_exceeded || err_exceeded,
+    })
+}
+fn run_json(binary: &Path, command: &str, args: &[String]) -> Result<Value> {
+    run_json_with_timeout(binary, command, args, Duration::from_secs(120))
+}
+fn run_json_with_timeout(
+    binary: &Path,
+    command: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<Value> {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_process(binary, &refs, timeout)?;
+    if output.exceeded {
+        return Err(OpxError::new(
+            "OPX_RESPONSE_TOO_LARGE",
+            "OPX Connect returned more output than the SDK limit.",
+        ));
+    }
+    let envelope: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| OpxError::new("OPX_INVALID_RESPONSE", "OPX Connect returned invalid JSON."))?;
+    if envelope.get("schema_version").and_then(Value::as_u64) != Some(SCHEMA_VERSION)
+        || envelope.get("command").and_then(Value::as_str) != Some(command)
+    {
+        return Err(OpxError::new(
+            "OPX_CONNECT_INCOMPATIBLE",
+            "OPX Connect returned an unsupported CLI schema or command response.",
+        ));
+    }
+    if envelope.get("ok").and_then(Value::as_bool) != Some(true) || !output.status.success() {
+        let error = envelope.get("error");
+        return Err(OpxError::new(
+            error
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("OPX_OPERATION_FAILED"),
+            error
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("OPX Connect operation failed."),
+        ));
+    }
+    envelope
+        .get("data")
+        .cloned()
+        .ok_or_else(|| invalid_response("data"))
+}
+fn local_path_argument(path: &Path) -> Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        OpxError::new(
+            "LOCAL_PATH_INVALID",
+            "The local path must be representable as UTF-8 by the OPX Connect CLI.",
+        )
+    })
+}
+fn invalid_response(field: &str) -> OpxError {
+    OpxError::new(
+        "OPX_INVALID_RESPONSE",
+        format!("OPX Connect returned invalid {field}."),
+    )
+}
+fn executable_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        candidates.push(PathBuf::from(home).join(".opx/bin/opx-connect"));
+    }
+    #[cfg(target_os = "macos")]
+    for location in [
+        "/opt/homebrew/bin/opx-connect",
+        "/usr/local/bin/opx-connect",
+    ] {
+        candidates.push(PathBuf::from(location));
+    }
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            candidates.push(dir.join("opx-connect"));
+        }
+    }
+    candidates.dedup();
+    candidates
+}
+fn safe_executable(path: &Path) -> bool {
+    if env::temp_dir()
+        .canonicalize()
+        .is_ok_and(|temp| path.starts_with(temp))
+    {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != unsafe { geteuid() }
+            || meta.permissions().mode() & 0o022 != 0
+            || meta.permissions().mode() & 0o111 == 0
+        {
+            return false;
+        }
+    }
+    let mut parent = path.parent();
+    while let Some(dir) = parent {
+        let Ok(meta) = fs::metadata(dir) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o022 != 0 {
+                return false;
+            }
+        }
+        parent = dir.parent();
+    }
+    true
+}
+#[cfg(unix)]
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn application_paths_reject_traversal_and_ambiguity() {
+        assert!(validate_relative_path("Documents/客户 01.pdf").is_ok());
+        assert!(validate_relative_path("../other").is_err());
+        assert!(validate_relative_path("a//b").is_err());
+        assert!(validate_relative_path("/etc/passwd").is_err());
+        assert!(validate_relative_path("a\\b").is_err());
+        assert!(validate_relative_path("a\0b").is_err());
+        assert!(validate_relative_path(".").is_ok());
+        assert!(valid_storage_root("/home/user/OPX").is_ok());
+        assert!(valid_storage_root("//home/user").is_err());
+        assert!(valid_storage_root("../outside").is_err());
+    }
+    #[test]
+    fn app_ids_are_validated() {
+        assert!(validate_app_id("com.opx.business").is_ok());
+        assert!(validate_app_id("bad..id").is_err());
+        assert!(validate_app_id("../etc").is_err());
+    }
+}

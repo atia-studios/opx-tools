@@ -1,6 +1,6 @@
 # CLI contract v1
 
-Commands: `--help`, `--version`, `init`, `status`, `list`, `doctor`, `setup`, `add`, `info`, `test`, `refresh`, `edit`, `remove`, `ssh`, `files list|stat|read|upload|download|mkdir`, `daemon run|start|stop|restart|status|enable|disable`, `connect`, `disconnect`, `reconnect`, `pause`, `resume`, `capabilities --json`, `config path`, and `config show`. `files` invokes an independent native OpenSSH SFTP subsystem; managed reuse and fallback are not used. The manager control commands currently require the Unix manager prototype; OS startup enable/disable returns `STARTUP_INTEGRATION_UNAVAILABLE`. No arguments opens a blocking line-oriented menu on a terminal. It reads the actual registry: empty means Setup/Exit onboarding; registered profiles mean the dashboard. Corrupt or unreadable state is a configuration error, never an empty-registry signal. Non-TTY no-argument invocation prints usage. EOF exits cleanly; Ctrl+C uses the OS interrupt action; no terminal mode is changed.
+Commands: `--help`, `--version`, `init`, `status`, `list`, `doctor`, `setup`, `add`, `info`, `test`, `refresh`, `edit`, `remove`, `ssh`, `files list|stat|read|upload|download|mkdir`, `daemon run|start|stop|restart|status|enable|disable`, `connect`, `disconnect`, `reconnect`, `pause`, `resume`, `capabilities --json`, `config path`, and `config show`. `connect`, `disconnect`, and `reconnect` accept `--json` for the standard version-1 response envelope. `files` invokes an independent native OpenSSH SFTP subsystem; managed reuse and fallback are not used. The manager control commands currently require the Unix manager prototype; OS startup enable/disable returns `STARTUP_INTEGRATION_UNAVAILABLE`. No arguments opens a blocking line-oriented menu on a terminal. It reads the actual registry: empty means Setup/Exit onboarding; registered profiles mean the dashboard. Corrupt or unreadable state is a configuration error, never an empty-registry signal. Non-TTY no-argument invocation prints usage. EOF exits cleanly; Ctrl+C uses the OS interrupt action; no terminal mode is changed.
 
 ## Registration and management
 
@@ -54,9 +54,9 @@ opx-connect daemon start|stop|restart [--json]
 opx-connect daemon status [--json]
 opx-connect daemon install|uninstall    # reconcile/remove current-user startup integration
 opx-connect daemon enable|disable       # macOS: set saved auto-start preference and LaunchAgent
-opx-connect connect SERVER_ID
-opx-connect disconnect SERVER_ID
-opx-connect reconnect SERVER_ID
+opx-connect connect SERVER_ID [--json]
+opx-connect disconnect SERVER_ID [--json]
+opx-connect reconnect SERVER_ID [--json]
 opx-connect pause|resume
 opx-connect capabilities --json
 ```

@@ -1,0 +1,222 @@
+import { execFile as execFileCallback } from "node:child_process";
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import { OpxError } from "../errors.js";
+import type { Capabilities, OpxOperation, OpxTransport, StorageBinding } from "../types.js";
+
+const execFile = promisify(execFileCallback);
+const OUTPUT_LIMIT = 24 * 1024 * 1024;
+const SAFE_PATHS = [join(homedir(), ".opx", "bin", "opx-connect"), "/opt/homebrew/bin/opx-connect", "/usr/local/bin/opx-connect"];
+
+export class NodeOpxTransport implements OpxTransport {
+  private constructor(readonly executablePath: string) {}
+
+  static async discover(explicitPath?: string): Promise<NodeOpxTransport> {
+    if (explicitPath && !isAbsolute(explicitPath)) throw new OpxError("OPX_CONNECT_INVALID_PATH", "An explicit OPX Connect path must be absolute.");
+    const candidates = explicitPath ? [explicitPath] : [...SAFE_PATHS, ...(process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => join(dir, "opx-connect"))];
+    let lastError: unknown;
+    for (const candidate of candidates) {
+      try {
+        const path = await realpath(resolve(candidate));
+        const metadata = await stat(path);
+        if (!metadata.isFile()) throw new OpxError("OPX_CONNECT_INVALID", "The selected OPX Connect path is not a regular executable file.");
+        if (!explicitPath && !await safeExecutable(path, metadata.mode, metadata.uid)) continue;
+        const output = await execFile(path, ["--version"], { encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024 });
+        if (!output.stdout.trim().startsWith("opx-connect ")) throw new OpxError("OPX_CONNECT_INVALID", "The selected executable did not identify itself as OPX Connect.");
+        const transport = new NodeOpxTransport(path);
+        await transport.request<unknown>({ kind: "system.info" });
+        return transport;
+      } catch (error) {
+        lastError = error;
+        if (explicitPath) throw error instanceof OpxError ? error : new OpxError("OPX_CONNECT_CANNOT_RUN", "The selected OPX Connect executable could not be validated.");
+      }
+    }
+    if (lastError instanceof OpxError) throw lastError;
+    throw new OpxError("OPX_CONNECT_NOT_INSTALLED", "OPX Connect was not found in a safe documented installation location or PATH entry.");
+  }
+
+  async request<T>(operation: OpxOperation): Promise<T> {
+    if (operation.kind === "system.info") {
+      const versionOutput = await execFile(this.executablePath, ["--version"], { encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024 });
+      const capabilities = await this.json<Capabilities>("capabilities", ["capabilities", "--json"], 5000);
+      const requiredFiles = ["list", "stat", "read", "upload", "download", "mkdir"];
+      if (capabilities.file_access?.available && (capabilities.file_access.api_version !== 1 || requiredFiles.some((item) => !capabilities.file_access?.operations.includes(item)))) throw new OpxError("OPX_CONNECT_INCOMPATIBLE", "OPX Connect does not expose the required file API v1 operations.");
+      if (capabilities.synchronization?.available && capabilities.synchronization.api_version !== 1) throw new OpxError("OPX_CONNECT_INCOMPATIBLE", "This SDK supports synchronization API version 1 only.");
+      const version = versionOutput.stdout.trim().replace(/^opx-connect\s+/, "");
+      return { version, capabilities } as T;
+    }
+    if (operation.kind === "manager.status") {
+      try { return await this.json<T>("daemon status", ["daemon", "status", "--json"]); }
+      catch (error) {
+        if (error instanceof OpxError && ["MANAGER_NOT_RUNNING", "IPC_CONNECTION_FAILED"].includes(error.code)) return { manager: { available: false, state: "stopped", paused: false }, servers: [] } as T;
+        throw error;
+      }
+    }
+    if (operation.kind === "storage.readBindings") return this.readBindings() as Promise<T>;
+    if (operation.kind === "storage.writeBindings") return this.writeBindings(operation.bindings) as Promise<T>;
+    if (operation.kind === "files.createText") {
+      const bytes = Buffer.from(operation.content, "utf8");
+      if (bytes.byteLength > 1024 * 1024) throw new OpxError("APP_STORAGE_JSON_TOO_LARGE", "Application JSON records are limited to 1 MiB.");
+      const localPath = join(tmpdir(), `opx-sdk-record-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+      try {
+        const file = await open(localPath, "wx", 0o600);
+        try {
+          await file.writeFile(bytes);
+          await file.sync();
+        } finally { await file.close(); }
+        return await this.json<T>("files upload", ["files", "upload", operation.serverId, localPath, operation.remotePath, "--json"]);
+      } finally { await unlink(localPath).catch(() => undefined); }
+    }
+    if (operation.kind === "sync.initialize") {
+      const plan = await this.request<{ plan_token: string }>({ kind: "sync.plan", profileId: operation.profileId });
+      if (plan.plan_token !== operation.planToken) throw new OpxError("SYNC_PLAN_CHANGED", "The synchronization plan changed after review. Review it again before approval.");
+      const args = ["sync", "initialize", operation.profileId, "--confirm", ...(operation.enable ? ["--enable"] : []), "--json"];
+      return this.json<T>("sync initialize", args);
+    }
+    const command = commandFor(operation);
+    return this.json<T>(command.expected, command.args);
+  }
+
+  private async json<T>(expected: string, args: string[], timeout = 120_000): Promise<T> {
+    const { stdout } = await this.run(args, timeout);
+    let response: unknown;
+    try { response = JSON.parse(stdout); } catch { throw new OpxError("OPX_INVALID_RESPONSE", "OPX Connect returned invalid JSON."); }
+    if (!response || typeof response !== "object") throw new OpxError("OPX_INVALID_RESPONSE", "OPX Connect returned an invalid response envelope.");
+    const envelope = response as { schema_version?: unknown; command?: unknown; ok?: unknown; data?: T; error?: { code?: string; message?: string; details?: unknown } };
+    if (envelope.schema_version !== 1 || envelope.command !== expected || typeof envelope.ok !== "boolean") throw new OpxError("OPX_CONNECT_INCOMPATIBLE", "OPX Connect returned an unsupported CLI response schema.");
+    if (!envelope.ok) throw new OpxError(envelope.error?.code ?? "OPX_OPERATION_FAILED", envelope.error?.message ?? "OPX Connect operation failed.", envelope.error?.details);
+    if (envelope.data === undefined) throw new OpxError("OPX_INVALID_RESPONSE", "OPX Connect omitted response data.");
+    return envelope.data;
+  }
+  private async run(args: string[], timeout = 120_000) {
+    try { return await execFile(this.executablePath, args, { encoding: "utf8", timeout, maxBuffer: OUTPUT_LIMIT }); }
+    catch (error) {
+      const e = error as { code?: string; stdout?: string; stderr?: string; killed?: boolean };
+      if (e.killed) throw new OpxError("OPX_CONNECT_TIMEOUT", "OPX Connect did not respond within the allowed time.");
+      if (typeof e.stdout === "string") {
+        try {
+          const response = JSON.parse(e.stdout) as { schema_version?: number; error?: { code?: string; message?: string; details?: unknown } };
+          if (response.schema_version === 1 && response.error) throw new OpxError(response.error.code ?? "OPX_OPERATION_FAILED", response.error.message ?? "OPX Connect operation failed.", response.error.details);
+        } catch (parseError) { if (parseError instanceof OpxError) throw parseError; }
+      }
+      throw new OpxError("OPX_CONNECT_CANNOT_RUN", "OPX Connect could not be executed or returned invalid command output.");
+    }
+  }
+  private async ensureStorageDirectories(create: boolean): Promise<boolean> {
+    for (const directory of [join(homedir(), ".opx"), join(homedir(), ".opx", "config")]) {
+      let metadata;
+      try { metadata = await lstat(directory); }
+      catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === "ENOENT" && !create) return false;
+        if (code !== "ENOENT") throw new OpxError("APP_STORAGE_CONFIG_UNAVAILABLE", "Could not inspect the OPX application-storage directory.");
+        await mkdir(directory, { mode: 0o700 }).catch(async () => { metadata = await lstat(directory); });
+        if (!metadata) metadata = await lstat(directory);
+      }
+      if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new OpxError("APP_STORAGE_CONFIG_UNAVAILABLE", "The OPX application-storage directory is not a normal directory.");
+      if (typeof process.getuid === "function" && metadata.uid !== process.getuid()) throw new OpxError("APP_STORAGE_CONFIG_UNAVAILABLE", "The OPX application-storage directory is not owned by the current user.");
+      await chmod(directory, 0o700).catch(() => undefined);
+    }
+    return true;
+  }
+  private bindingPath(): string { return join(homedir(), ".opx", "config", "application-storage.json"); }
+  private async readBindings(): Promise<StorageBinding[]> {
+    try {
+      if (!(await this.ensureStorageDirectories(false))) return [];
+      const path = this.bindingPath();
+      const metadata = await lstat(path);
+      if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 1024 * 1024) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage configuration is not a bounded regular file.");
+      if (typeof process.getuid === "function" && metadata.uid !== process.getuid()) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage configuration is not owned by the current user.");
+      await chmod(path, 0o600).catch(() => { throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Could not secure application storage configuration permissions."); });
+      const envelope = JSON.parse(await readFile(path, "utf8")) as { schema_version?: number; bindings?: unknown[] };
+      if (envelope.schema_version !== 1 || !Array.isArray(envelope.bindings)) throw new OpxError("APP_STORAGE_CONFIG_VERSION", "Application storage configuration has an unsupported schema.");
+      if (!envelope.bindings.every(isStorageBinding) || new Set(envelope.bindings.map((item) => (item as StorageBinding).appId)).size !== envelope.bindings.length) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage bindings contain invalid or duplicate entries.");
+      return envelope.bindings as StorageBinding[];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if (error instanceof OpxError) throw error;
+      throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage configuration is invalid or unreadable.");
+    }
+  }
+  private async writeBindings(bindings: StorageBinding[]): Promise<void> {
+    if (!bindings.every(isStorageBinding) || new Set(bindings.map((item) => item.appId)).size !== bindings.length) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage bindings contain invalid or duplicate entries.");
+    if (Buffer.byteLength(JSON.stringify({ schema_version: 1, bindings }), "utf8") > 1024 * 1024) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage configuration exceeds its size limit.");
+    await this.ensureStorageDirectories(true);
+    const path = this.bindingPath();
+    const directory = join(homedir(), ".opx", "config");
+    const temporary = join(directory, `.application-storage-${process.pid}-${Date.now()}.tmp`);
+    try {
+      await writeFile(temporary, JSON.stringify({ schema_version: 1, bindings }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
+      await rename(temporary, path);
+    } catch {
+      await import("node:fs/promises").then(({ rm }) => rm(temporary, { force: true }));
+      throw new OpxError("APP_STORAGE_CONFIG_WRITE_FAILED", "Could not persist application storage bindings.");
+    }
+  }
+}
+
+function commandFor(operation: Exclude<OpxOperation, { kind: "storage.readBindings" | "storage.writeBindings" | "sync.initialize" }>): { expected: string; args: string[] } {
+  switch (operation.kind) {
+    case "system.info": return { expected: "capabilities", args: ["capabilities", "--json"] };
+    case "servers.list": return { expected: "list", args: ["list", "--json"] };
+    case "servers.get": return { expected: "info", args: ["info", operation.serverId, "--json"] };
+    case "manager.status": return { expected: "daemon status", args: ["daemon", "status", "--json"] };
+    case "connection.testFresh": return { expected: "test", args: ["test", operation.serverId, "--fresh", "--json"] };
+    case "connection.connect": case "connection.disconnect": case "connection.reconnect": {
+      const action = operation.kind.slice("connection.".length);
+      return { expected: action, args: [action, operation.serverId, "--json"] };
+    }
+    case "files.list": case "files.stat": case "files.readText": case "files.mkdir": {
+      const action = operation.kind === "files.readText" ? "read" : operation.kind.slice("files.".length);
+      return { expected: `files ${action}`, args: ["files", action, operation.serverId, operation.path, "--json"] };
+    }
+    case "files.upload": return { expected: "files upload", args: ["files", "upload", operation.serverId, operation.localPath, operation.remotePath, ...(operation.overwrite ? ["--overwrite"] : []), "--json"] };
+    case "files.createText": throw new OpxError("OPX_UNSUPPORTED_OPERATION", "Text creation must use the bounded exclusive-create adapter path.");
+    case "files.download": return { expected: "files download", args: ["files", "download", operation.serverId, operation.remotePath, operation.localPath, ...(operation.overwrite ? ["--overwrite"] : []), "--json"] };
+    case "sync.list": return { expected: "sync list", args: ["sync", "list", "--json"] };
+    case "sync.add": return { expected: "sync add", args: ["sync", "add", operation.profile.serverId, "--name", operation.profile.name, "--local", operation.profile.localPath, "--remote", operation.profile.remotePath, "--direction", operation.profile.direction ?? "bidirectional", "--json"] };
+    case "sync.plan": case "sync.status": case "sync.run": case "sync.pause": case "sync.resume": case "sync.remove": {
+      const action = operation.kind.slice("sync.".length);
+      return { expected: `sync ${action}`, args: ["sync", action, operation.profileId, ...(action === "remove" ? ["--confirm"] : []), "--json"] };
+    }
+  }
+}
+function isStorageBinding(value: unknown): value is StorageBinding {
+  if (!value || typeof value !== "object") return false;
+  const binding = value as Partial<StorageBinding>;
+  const root = binding.remoteRoot;
+  return typeof binding.appId === "string" && isAppId(binding.appId)
+    && typeof binding.serverId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(binding.serverId)
+    && typeof root === "string" && validStorageRoot(root)
+    && typeof binding.createdAt === "number" && Number.isSafeInteger(binding.createdAt) && binding.createdAt >= 0
+    && binding.schemaVersion === 1;
+}
+function isAppId(value: string): boolean { return value.length <= 255 && value.split(".").length >= 2 && value.split(".").every((part) => /^[a-z0-9_-]+$/.test(part)); }
+function validStorageRoot(path: string): boolean {
+  if (!path || path.includes("\0")) return false;
+  if (path === "." || path === "/") return true;
+  const relative = path.startsWith("/") ? path.slice(1) : path;
+  return !relative.endsWith("/") && relative.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+}
+async function safeExecutable(path: string, mode: number, uid: number): Promise<boolean> {
+  if (process.platform !== "darwin" && process.platform !== "linux") return false;
+  const temporary = resolve(tmpdir());
+  if (path === temporary || path.startsWith(`${temporary}${sep}`)) return false;
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : -1;
+  if (uid !== currentUid || (mode & 0o022) !== 0 || (mode & 0o111) === 0) return false;
+  let directory = resolve(path, "..");
+  while (true) {
+    try {
+      const metadata = await stat(directory);
+      if (!metadata.isDirectory() || (metadata.mode & 0o022) !== 0) return false;
+    } catch { return false; }
+    const parent = resolve(directory, "..");
+    if (parent === directory) break;
+    directory = parent;
+  }
+  return true;
+}
+
+export type { Capabilities };

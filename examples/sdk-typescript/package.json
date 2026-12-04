@@ -1,0 +1,8 @@
+{
+  "name": "opx-connect-sdk-example",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "tsc -p tsconfig.json" },
+  "dependencies": { "@opx/connect": "file:../../sdk/typescript" },
+  "devDependencies": { "@types/node": "^22.0.0", "typescript": "~5.9.3" }
+}

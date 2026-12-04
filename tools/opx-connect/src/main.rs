@@ -75,26 +75,25 @@ fn main() -> ExitCode {
                 )
                 .into()
             }
-            cli::Action::Connect { server_id } => output::finish(
+            cli::Action::Connect { server_id, json } => output::finish(
                 "connect",
-                false,
+                json,
                 paths::root()
-                    .and_then(|root| manager::run_cli(&root, "connect", Some(&server_id), false)),
+                    .and_then(|root| manager::run_cli(&root, "connect", Some(&server_id), json)),
             )
             .into(),
-            cli::Action::Disconnect { server_id } => output::finish(
+            cli::Action::Disconnect { server_id, json } => output::finish(
                 "disconnect",
-                false,
-                paths::root().and_then(|root| {
-                    manager::run_cli(&root, "disconnect", Some(&server_id), false)
-                }),
+                json,
+                paths::root()
+                    .and_then(|root| manager::run_cli(&root, "disconnect", Some(&server_id), json)),
             )
             .into(),
-            cli::Action::Reconnect { server_id } => output::finish(
+            cli::Action::Reconnect { server_id, json } => output::finish(
                 "reconnect",
-                false,
+                json,
                 paths::root()
-                    .and_then(|root| manager::run_cli(&root, "reconnect", Some(&server_id), false)),
+                    .and_then(|root| manager::run_cli(&root, "reconnect", Some(&server_id), json)),
             )
             .into(),
             cli::Action::Pause => output::finish(

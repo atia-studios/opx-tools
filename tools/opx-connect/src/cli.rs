@@ -112,12 +112,18 @@ pub enum Action {
     },
     Connect {
         server_id: String,
+        #[arg(long)]
+        json: bool,
     },
     Disconnect {
         server_id: String,
+        #[arg(long)]
+        json: bool,
     },
     Reconnect {
         server_id: String,
+        #[arg(long)]
+        json: bool,
     },
     Pause,
     Resume,
@@ -237,9 +243,9 @@ impl Action {
             Self::Keys { .. } => ("keys", false),
             Self::Auth { .. } => ("auth", false),
             Self::Daemon { .. } => ("daemon", false),
-            Self::Connect { .. } => ("connect", false),
-            Self::Disconnect { .. } => ("disconnect", false),
-            Self::Reconnect { .. } => ("reconnect", false),
+            Self::Connect { json, .. } => ("connect", *json),
+            Self::Disconnect { json, .. } => ("disconnect", *json),
+            Self::Reconnect { json, .. } => ("reconnect", *json),
             Self::Pause => ("pause", false),
             Self::Resume => ("resume", false),
             Self::Capabilities { json } => ("capabilities", *json),

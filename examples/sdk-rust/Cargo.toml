@@ -1,0 +1,12 @@
+[package]
+name = "opx-connect-sdk-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+opx-connect-sdk = { path = "../../sdk/rust/opx-connect-sdk" }
+uuid = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[workspace]

@@ -1,0 +1,9 @@
+{
+  "name": "opx-connect-sdk-tauri-example",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opx/connect": "file:../../sdk/typescript",
+    "@tauri-apps/api": "^2.13.0"
+  }
+}
