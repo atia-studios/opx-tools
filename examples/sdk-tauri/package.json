@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@opx/connect": "file:../../sdk/typescript",
+    "@atia-studios/opx-connect": "0.2.0",
     "@tauri-apps/api": "^2.13.0"
   }
 }

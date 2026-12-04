@@ -4,11 +4,11 @@ OPX Connect is the locally installed infrastructure application that owns regist
 
 ## Rust
 
-Add the local crate to an application manifest:
+Pin the Rust crate to a reviewed full Git commit SHA in the consuming application's manifest. The example below is the current scaffold revision; update it only to another reviewed immutable commit:
 
 ```toml
 [dependencies]
-opx-connect-sdk = { path = "../../sdk/rust/opx-connect-sdk" }
+opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "9d90b4aaf5589b38cbbd9a1c99a38f8824f7f4fb" }
 ```
 
 Run discovery from an async context (Tokio `rt` is sufficient for the core SDK):
@@ -46,14 +46,17 @@ Keep a clone of `TransferOptions` and call `cancel()` to request cooperative can
 
 ## TypeScript / Node.js
 
-From a trusted Node.js application, install the local package during development:
+From a trusted Node.js application with authorized access to the private GitHub Packages registry, install the versioned package:
 
 ```sh
-npm install ../../sdk/typescript
+npm config set @atia-studios:registry https://npm.pkg.github.com
+npm install @atia-studios/opx-connect@0.2.0
 ```
 
+Configure npm authentication with an owner-approved credential with `read:packages`; see [release and owner setup](releasing.md).
+
 ```ts
-import { OPXConnect, OpxError } from "@opx/connect";
+import { OPXConnect, OpxError } from "@atia-studios/opx-connect";
 
 try {
   const opx = await OPXConnect.create(); // validates --version and capabilities
@@ -84,7 +87,7 @@ Do not invoke subprocesses from a WebView. The `TauriOpxTransport` maps only spe
 
 ```ts
 import { invoke } from "@tauri-apps/api/core";
-import { OPXConnect, TauriOpxTransport } from "@opx/connect";
+import { OPXConnect, TauriOpxTransport } from "@atia-studios/opx-connect";
 
 const opx = OPXConnect.fromTransport(new TauriOpxTransport(invoke));
 const servers = await opx.servers.list();

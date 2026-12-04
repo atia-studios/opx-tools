@@ -2,15 +2,13 @@
 
 This quick guide is for a future trusted OPX Business application using application ID `com.opx.business`. The SDK is ready for local integration; it does not implement Business features or enforce third-party permissions.
 
-## Local development dependencies
+## Versioned dependencies
 
-Keep OPX Tools alongside the independent Business repository during local development. Adjust paths for your checkout; no package is published.
+Use the immutable Rust Git SHA and private TypeScript registry version for an independent consumer; do not use a checkout-relative dependency path.
 
-- **Rust application:** in the Business backend `Cargo.toml`, add `opx-connect-sdk = { path = "../opx-tools/sdk/rust/opx-connect-sdk" }`. In an async binary, include `tokio = { version = "1", features = ["macros", "rt-multi-thread"] }` and `uuid = "1"`; the JSON example below also uses `serde_json = "1"`.
-- **TypeScript / Node.js:** from the Business app root run `npm install ../opx-tools/sdk/typescript`. Node.js and the package's generated `dist` output are required. The SDK is imported as `@opx/connect`; it is not a browser SDK.
-- **Tauri:** add the same Rust path dependency to the Tauri backend crate (commonly `src-tauri/Cargo.toml`) and use native Tauri commands that call the Rust SDK. Do not execute a subprocess from a WebView. The TypeScript Tauri adapter exposes only its documented named commands; its current interface does not implement application-storage or sync commands.
-
-For an independent consumer repository, build the local TypeScript package with `npm --prefix ../opx-tools/sdk/typescript install` and `npm --prefix ../opx-tools/sdk/typescript run build`, then install the path dependency in the consumer. Rebuild the package after SDK source changes. None of these commands publishes it.
+- **Rust application:** in the Business backend `Cargo.toml`, pin `opx-connect-sdk` to the full `git`/`rev` in [getting started](getting-started.md). In an async binary, include `tokio = { version = "1", features = ["macros", "rt-multi-thread"] }` and `uuid = "1"`; the JSON example below also uses `serde_json = "1"`.
+- **TypeScript / Node.js:** configure access to `https://npm.pkg.github.com` and install `@atia-studios/opx-connect@0.2.0`. Node.js is required; this is not a browser SDK. See [release and owner setup](releasing.md) for private package access and authentication.
+- **Tauri:** pin the same Rust Git dependency in the Tauri backend crate (commonly `src-tauri/Cargo.toml`) and use native Tauri commands that call the Rust SDK. Do not execute a subprocess from a WebView. The TypeScript Tauri adapter exposes only its documented named commands; its current interface does not implement application-storage or sync commands.
 
 ## Rust quick start
 
@@ -76,10 +74,10 @@ The approved root must already exist on the selected server before the one-time 
 
 ## TypeScript / Node.js quick start
 
-Run `npm install ../opx-tools/sdk/typescript` in the Business application. This example uses the Node adapter, an explicit server UUID selected in the UI, the explicit approved root, storage reopening, file transfer and create-once JSON:
+After configuring GitHub Packages access, run `npm install @atia-studios/opx-connect@0.2.0` in the Business application. This example uses the Node adapter, an explicit server UUID selected in the UI, the explicit approved root, storage reopening, file transfer and create-once JSON:
 
 ```ts
-import { OPXConnect, OpxError } from "@opx/connect";
+import { OPXConnect, OpxError } from "@atia-studios/opx-connect";
 import { basename } from "node:path";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline/promises";
@@ -167,4 +165,4 @@ Use `opx.sync().create(...)` (Rust) or `opx.sync.create(...)` (TypeScript) only 
 - Relative paths are validated as POSIX paths but this is not a security sandbox. A trusted local application with access to OPX Connect can still access files permitted to the registered SSH account. Enforced third-party permissions are deferred.
 - JSON records are bounded to 1 MiB. Create-only writes do not overwrite; safe mutable replacement is unsupported. Existing manual SFTP overwrite is non-atomic and is not used for application records.
 - Sync retains OPX Connect's approval, conflict and deletion-preservation behavior. It is not database replication.
-- SDK release is `0.1.0`; it validates CLI JSON schema version 1 and available file/sync API versions. See [getting started](getting-started.md), [API reference](api-reference.md), [application storage](application-storage.md), [errors](errors.md) and [security](security.md).
+- SDK release is `0.2.0`; it validates CLI JSON schema version 1 and available file/sync API versions. See [getting started](getting-started.md), [release and owner setup](releasing.md), [API reference](api-reference.md), [application storage](application-storage.md), [errors](errors.md) and [security](security.md).

@@ -1,0 +1,48 @@
+name: Publish OPX Connect TypeScript SDK
+on:
+  push:
+    tags:
+      - 'sdk-v*'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'sdk-v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - run: rustup default stable
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --workspace
+      - run: cargo check --locked --manifest-path examples/sdk-rust/Cargo.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://npm.pkg.github.com
+          scope: '@atia-studios'
+      - name: Verify release tag and package owner
+        working-directory: sdk/typescript
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          name=$(node -p "require('./package.json').name")
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          test "$GITHUB_REF_NAME" = "sdk-v$version"
+          test "$name" = "@$owner/opx-connect"
+      - run: npm ci --prefix sdk/typescript
+      - run: npm run build --prefix sdk/typescript
+      - name: Verify package contents without publishing
+        working-directory: sdk/typescript
+        run: npm pack --dry-run --json
+      - name: Publish to GitHub Packages
+        working-directory: sdk/typescript
+        run: npm publish --registry=https://npm.pkg.github.com
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

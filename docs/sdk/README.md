@@ -1,19 +1,30 @@
 # OPX Connect SDK v0.2.0
 
-Implementation: local Rust SDK at [`sdk/rust/opx-connect-sdk`](../../sdk/rust/opx-connect-sdk) and TypeScript package at [`sdk/typescript`](../../sdk/typescript). Both SDK artifacts are version `0.2.0` and remain unpublished; consuming applications are not changed. v0.2 adds optional verified staged transfers with progress/cancellation and storage-root-scoped file operations to the existing CLI engine. The v0.1 methods and CLI file API remain available; v0.1 engines return explicit unsupported-capability errors from v0.2-only methods.
+## Implementation and completion report
 
-Start with [Getting started](getting-started.md). Other references: [API reference](api-reference.md), [application storage](application-storage.md), [error codes](errors.md), [security model](security.md), and [OPX Business integration](opx-business-integration.md).
+The v0.2.0 SDK implementation is present in the local Rust crate at [`sdk/rust/opx-connect-sdk`](../../sdk/rust/opx-connect-sdk) and the private TypeScript package [`@atia-studios/opx-connect`](../../sdk/typescript). Both artifacts use version `0.2.0`; the Rust crate remains `publish = false` and is consumed from immutable Git revisions, while TypeScript is configured for GitHub Packages. No consuming application is changed by this release scaffold.
 
-Local dependency setup:
+The v0.2.0 implementation adds optional verified staged transfers with byte progress and cooperative cancellation, SHA-256 verification, no-overwrite finalization, and storage-root-scoped operations to the existing CLI engine. Existing v0.1-compatible APIs remain available; v0.1 engines return explicit unsupported-capability errors for v0.2-only methods. See the [API reference](api-reference.md) for details and limitations.
 
-```toml
-# Cargo.toml, path relative to the consuming Rust app
-opx-connect-sdk = { path = "../../sdk/rust/opx-connect-sdk" }
-```
+Distribution scaffolding is complete locally:
+
+- Rust consumer examples pin the repository to a full 40-character commit SHA rather than a checkout-relative path.
+- TypeScript package metadata targets the repository owner's `@atia-studios` GitHub Packages scope. CI builds and packs it without publishing.
+- `.github/workflows/publish-sdk.yml` is limited to an explicit `sdk-v*` tag push or manual dispatch against a tag, validates the tag/package version and owner scope, then uses the workflow `GITHUB_TOKEN` only for the publish step.
+- The repository owner must still configure immutable SDK tag rules and GitHub Packages access/permissions. See [release and owner setup](releasing.md).
+
+## Consumer dependencies
+
+Rust consumers should copy the pinned `git` dependency from [`examples/sdk-rust/Cargo.toml`](../../examples/sdk-rust/Cargo.toml) and update its SHA only to a reviewed release commit. Do not replace it with a branch or movable tag.
+
+Node.js consumers install the private v0.2.0 package from GitHub Packages after completing the [registry authentication and repository-access setup](releasing.md):
 
 ```sh
-# From a trusted Node.js app directory
-npm install ../../sdk/typescript
+npm install @atia-studios/opx-connect@0.2.0 --registry=https://npm.pkg.github.com
 ```
 
-Build package JavaScript/types before consuming the TypeScript local package: `cd sdk/typescript && npm install && npm run build`. No npm or crates.io publication is part of this milestone. For Rust: `cargo check -p opx-connect-sdk`; example: `cargo run --manifest-path examples/sdk-rust/Cargo.toml`.
+The SDK is Node/native-adapter oriented, not a browser SDK. Start with [Getting started](getting-started.md). Other references: [API reference](api-reference.md), [application storage](application-storage.md), [error codes](errors.md), [security model](security.md), and [OPX Business integration](opx-business-integration.md).
+
+## Validation status
+
+The release workflow was not dispatched and no package was published or tag created during this work. Local validation results for package metadata, npm build/pack, Rust workspace tests, and SDK integration acceptance are recorded in the task completion summary and are kept separate from publication.

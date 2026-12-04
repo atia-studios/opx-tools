@@ -1,11 +1,12 @@
 {
-  "name": "@opx/connect",
+  "name": "@atia-studios/opx-connect",
   "version": "0.2.0",
-  "private": true,
   "type": "module",
+  "repository": "git+https://github.com/atia-studios/opx-tools.git",
+  "publishConfig": { "registry": "https://npm.pkg.github.com" },
   "exports": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": ["dist"],
-  "scripts": { "build": "tsc -p tsconfig.json" },
+  "scripts": { "build": "tsc -p tsconfig.json", "prepack": "npm run build" },
   "devDependencies": { "@types/node": "^22.0.0", "typescript": "~5.9.3" }
 }

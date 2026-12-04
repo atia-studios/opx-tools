@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { OPXConnect, TauriOpxTransport } from "@opx/connect";
+import { OPXConnect, TauriOpxTransport } from "@atia-studios/opx-connect";
 
 // This adapter calls only the app's named native commands; it does not expose shell execution.
 export const opx = OPXConnect.fromTransport(new TauriOpxTransport(invoke));

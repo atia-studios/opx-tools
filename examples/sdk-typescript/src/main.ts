@@ -1,4 +1,4 @@
-import { OPXConnect, OpxError } from "@opx/connect";
+import { OPXConnect, OpxError } from "@atia-studios/opx-connect";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { createInterface } from "node:readline/promises";

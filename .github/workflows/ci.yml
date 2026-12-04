@@ -23,3 +23,16 @@ jobs:
           python3 tools/opx-connect/tests/menu.py target/release/opx-connect
       - if: runner.os == 'Windows'
         run: ./tools/opx-connect/tests/install-windows.ps1 -Binary target/release/opx-connect.exe
+
+  sdk-typescript:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --prefix sdk/typescript
+      - run: npm run build --prefix sdk/typescript
+      - name: Verify package contents without publishing
+        working-directory: sdk/typescript
+        run: npm pack --dry-run --json

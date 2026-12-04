@@ -14,7 +14,7 @@ The Rust crate and TypeScript package are `0.2.0`; this does not change the OPX 
 - `sync().list/create/plan/approve/status/run/pause/resume/remove` maps to the existing CLI. Approval still requires a reviewed plan token.
 - `storage().open(app_id, server_uuid, Some(approved_root))` creates or reopens a local v1 binding. Existing storage methods remain for v0.1 source compatibility. New methods are `list_scoped`, `mkdir_scoped`, `upload_verified`, `download_verified`, `read_json_scoped`, `create_json_verified`, and `delete`. `delete` removes one file or one empty directory only.
 
-## TypeScript (`@opx/connect`)
+## TypeScript (`@atia-studios/opx-connect`)
 
 - `OPXConnect.create({ executablePath? })` selects the Node adapter; `fromTransport` accepts a custom/native adapter.
 - System, server, connection, synchronization and legacy file APIs remain available.

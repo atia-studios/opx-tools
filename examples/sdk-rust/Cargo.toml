@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-opx-connect-sdk = { path = "../../sdk/rust/opx-connect-sdk" }
+opx-connect-sdk = { git = "https://github.com/atia-studios/opx-tools.git", rev = "9d90b4aaf5589b38cbbd9a1c99a38f8824f7f4fb" }
 serde_json = "1"
 uuid = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
