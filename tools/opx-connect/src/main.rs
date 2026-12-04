@@ -8,6 +8,7 @@ mod files;
 mod input;
 mod interactive;
 mod keys;
+mod managed_storage;
 mod manager;
 mod output;
 mod paths;
@@ -214,6 +215,15 @@ fn main() -> ExitCode {
                     command,
                     json,
                     paths::root().and_then(|root| files::run(&root, action)),
+                )
+                .into()
+            }
+            cli::Action::ManagedStorage { action } => {
+                let (command, json) = action.output();
+                output::finish(
+                    command,
+                    json,
+                    paths::root().and_then(|root| managed_storage::run(&root, action)),
                 )
                 .into()
             }

@@ -93,6 +93,11 @@ pub enum Action {
         #[command(subcommand)]
         action: crate::files::FileAction,
     },
+    /// Access optional OPX-managed storage through the restricted SSH subsystem.
+    ManagedStorage {
+        #[command(subcommand)]
+        action: crate::managed_storage::ManagedAction,
+    },
     /// Manage persistent synchronization profiles.
     Sync {
         #[command(subcommand)]
@@ -239,6 +244,7 @@ impl Action {
             Self::Remove { .. } => ("remove", false),
             Self::Ssh { .. } => ("ssh", false),
             Self::Files { .. } => ("files", false),
+            Self::ManagedStorage { .. } => ("storage managed", false),
             Self::Sync { .. } => ("sync", false),
             Self::Keys { .. } => ("keys", false),
             Self::Auth { .. } => ("auth", false),

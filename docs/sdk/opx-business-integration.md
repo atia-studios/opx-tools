@@ -8,7 +8,36 @@ Use the immutable Rust Git SHA and private TypeScript registry version for an in
 
 - **Rust application:** in the Business backend `Cargo.toml`, pin `opx-connect-sdk` to the full `git`/`rev` in [getting started](getting-started.md). In an async binary, include `tokio = { version = "1", features = ["macros", "rt-multi-thread"] }` and `uuid = "1"`; the JSON example below also uses `serde_json = "1"`.
 - **TypeScript / Node.js:** configure access to `https://npm.pkg.github.com` and install `@atia-studios/opx-connect@0.2.0`. Node.js is required; this is not a browser SDK. See [release and owner setup](releasing.md) for private package access and authentication.
-- **Tauri:** pin the same Rust Git dependency in the Tauri backend crate (commonly `src-tauri/Cargo.toml`) and use native Tauri commands that call the Rust SDK. Do not execute a subprocess from a WebView. The TypeScript Tauri adapter exposes only its documented named commands; its current interface does not implement application-storage or sync commands.
+- **Tauri:** pin the same Rust Git dependency in the Tauri backend crate (commonly `src-tauri/Cargo.toml`) and use native Tauri commands that call the Rust SDK. Do not execute a subprocess from a WebView. The TypeScript Tauri adapter exposes only named commands; OPX Files now has a managed-storage command, while legacy binding persistence and sync remain consumer/backend responsibilities.
+
+## Optional server-managed storage
+
+The existing Rust and TypeScript examples below use direct SFTP and keep their approved-remote-root binding semantics. For an administrator-configured server that offers OPX Connect Server, use the separate managed API instead. First select a registered server UUID as usual; `openManaged` performs a per-server capability check and authorization check, and then routes object names to server-managed physical volumes. No path is supplied by the app.
+
+```ts
+const storage = await opx.storage.openManaged({
+  appId: "com.opx.business",
+  serverId,
+  storageClass: "default"
+});
+await storage.upload(localDocument, `Documents/${randomUUID()}.pdf`, {
+  signal: abortController.signal,
+  onProgress: ({ bytes_transferred }) => console.log(bytes_transferred)
+});
+```
+
+For Atia Content or other large media workloads, an administrator can register a `bulk` class and authorize the application's SSH UID for the namespace:
+
+```ts
+const media = await opx.storage.openManaged({
+  appId: "com.atia.content",
+  serverId,
+  storageClass: "bulk"
+});
+await media.upload(localVideo, `Assets/${randomUUID()}.mov`);
+```
+
+The equivalent Rust call is `opx.storage().open_managed("com.opx.business", server_id, Some("default")).await?`. Apps using the same SSH UID are not isolated by their app IDs; the server administrator must use distinct SSH users/UIDs for that boundary. An ordinary SFTP server continues to work with the examples below and returns an explicit unsupported-service error only if the managed API is requested. See the [OPX Connect Server installation and authorization guide](../opx-connect-server/README.md).
 
 ## Rust quick start
 

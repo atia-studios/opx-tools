@@ -403,6 +403,63 @@ pub async fn download_file(
 }
 
 #[tauri::command]
+pub async fn managed_storage_operation(
+    operation: String,
+    server_id: String,
+    app_id: Option<String>,
+    name: Option<String>,
+    local_path: Option<String>,
+    storage_class: Option<String>,
+    after_name: Option<String>,
+    limit: Option<u16>,
+    transfer_id: Option<String>,
+    expected_sha256: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, OpxError> {
+    let config_dir = PathBuf::clone(&state.config_dir);
+    blocking(move || {
+        let command = match operation.as_str() {
+            "capabilities" => "storage managed capabilities",
+            "open" => "storage managed open",
+            "list" => "storage managed list",
+            "stat" => "storage managed stat",
+            "upload" => "storage managed upload",
+            "download" => "storage managed download",
+            "delete" => "storage managed delete",
+            "transfer-status" => "storage managed transfer-status",
+            "diagnostics" => "storage managed diagnostics",
+            _ => return Err(OpxError::new("OPX_UNSUPPORTED_OPERATION", "Unknown managed-storage operation.")),
+        };
+        let mut args = vec!["managed-storage".into(), operation];
+        args.push(server_id);
+        if let Some(app_id) = app_id { args.push(app_id); }
+        match args.get(1).map(String::as_str) {
+            Some("open") => { if let Some(class) = storage_class { args.extend(["--storage-class".into(), class]); } }
+            Some("list") => {
+                if let Some(after) = after_name { args.extend(["--after-name".into(), after]); }
+                if let Some(limit) = limit { args.extend(["--limit".into(), limit.to_string()]); }
+            }
+            Some("stat") | Some("delete") => { args.push(name.ok_or_else(|| OpxError::new("INVALID_ARGUMENT", "Object name is required."))?); }
+            Some("upload") => {
+                args.push(name.ok_or_else(|| OpxError::new("INVALID_ARGUMENT", "Object name is required."))?);
+                args.push(local_path.ok_or_else(|| OpxError::new("INVALID_ARGUMENT", "Local upload path is required."))?);
+                if let Some(class) = storage_class { args.extend(["--storage-class".into(), class]); }
+                if let Some(checksum) = expected_sha256 { args.extend(["--expected-sha256".into(), checksum]); }
+            }
+            Some("download") => {
+                args.push(name.ok_or_else(|| OpxError::new("INVALID_ARGUMENT", "Object name is required."))?);
+                args.push(local_path.ok_or_else(|| OpxError::new("INVALID_ARGUMENT", "Local download path is required."))?);
+            }
+            Some("transfer-status") => { args.push(transfer_id.ok_or_else(|| OpxError::new("INVALID_ARGUMENT", "Transfer ID is required."))?); }
+            _ => {}
+        }
+        args.push("--json".into());
+        let binary = binary(&config_dir)?;
+        json_operation(binary, command, args)
+    }).await
+}
+
+#[tauri::command]
 pub async fn create_directory(
     server_id: String,
     path: String,

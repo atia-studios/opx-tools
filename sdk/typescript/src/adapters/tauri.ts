@@ -46,6 +46,19 @@ export class TauriOpxTransport implements OpxTransport {
       case "files.delete": throw unsupported("Storage-scoped deletion is not registered by this Tauri backend.");
       case "sync.list": case "sync.add": case "sync.plan": case "sync.initialize": case "sync.status": case "sync.run": case "sync.pause": case "sync.resume": case "sync.remove":
         throw unsupported("Synchronization requires narrow native Tauri commands that this application has not registered.");
+      case "storage.managedCapabilities": return this.call<T>("managed_storage_operation", { operation: "capabilities", serverId: operation.serverId });
+      case "storage.openManaged": return this.call<T>("managed_storage_operation", { operation: "open", serverId: operation.serverId, appId: operation.appId, storageClass: operation.storageClass });
+      case "storage.managedList": return this.call<T>("managed_storage_operation", { operation: "list", serverId: operation.serverId, appId: operation.appId, afterName: operation.afterName, limit: operation.limit });
+      case "storage.managedStat": return this.call<T>("managed_storage_operation", { operation: "stat", serverId: operation.serverId, appId: operation.appId, name: operation.name });
+      case "storage.managedUpload":
+        if (operation.options?.signal || operation.options?.onProgress) throw unsupported("Managed transfers through this Tauri transport do not yet support progress callbacks or cancellation.");
+        return this.call<T>("managed_storage_operation", { operation: "upload", serverId: operation.serverId, appId: operation.appId, name: operation.name, localPath: operation.localPath, storageClass: operation.storageClass, expectedSha256: operation.expectedSha256 });
+      case "storage.managedDownload":
+        if (operation.options?.signal || operation.options?.onProgress) throw unsupported("Managed transfers through this Tauri transport do not yet support progress callbacks or cancellation.");
+        return this.call<T>("managed_storage_operation", { operation: "download", serverId: operation.serverId, appId: operation.appId, name: operation.name, localPath: operation.localPath });
+      case "storage.managedDelete": return this.call<T>("managed_storage_operation", { operation: "delete", serverId: operation.serverId, appId: operation.appId, name: operation.name });
+      case "storage.managedTransferStatus": return this.call<T>("managed_storage_operation", { operation: "transfer-status", serverId: operation.serverId, appId: operation.appId, transferId: operation.transferId });
+      case "storage.managedDiagnostics": return this.call<T>("managed_storage_operation", { operation: "diagnostics", serverId: operation.serverId });
       case "storage.readBindings": return this.call<T>("read_app_storage_bindings");
       case "storage.writeBindings": return this.call<T>("write_app_storage_bindings", { bindings: operation.bindings });
     }

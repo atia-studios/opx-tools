@@ -1177,6 +1177,23 @@ pub fn sftp_args(
     args
 }
 
+pub fn managed_storage_args(
+    details: &ServerDetails,
+    trust: &TrustStore,
+    identity_file: Option<&Path>,
+) -> Vec<String> {
+    let mut args = ssh_args(
+        details,
+        trust,
+        "opx-managed-storage-v1",
+        identity_file,
+        false,
+    );
+    let host_index = args.len() - 2;
+    args.splice(host_index..host_index, ["-T".into(), "-s".into()]);
+    args
+}
+
 fn classify_ssh_error(output: &ProcessOutput, operation: &'static str) -> ConnectionError {
     let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
     if diagnostic.contains("permission denied")

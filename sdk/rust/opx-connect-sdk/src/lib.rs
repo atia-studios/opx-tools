@@ -391,6 +391,43 @@ impl OpxConnect {
         let _ = fs::remove_dir(cancel_directory);
         result
     }
+    async fn managed_transfer<T: DeserializeOwned + Send + 'static>(
+        &self,
+        mut args: Vec<String>,
+        command: &'static str,
+        options: TransferOptions,
+    ) -> Result<T> {
+        let cancel_directory = create_transfer_directory()?;
+        let cancel_file = cancel_directory.join("cancel");
+        let cancel_path = match local_path_argument(&cancel_file) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = fs::remove_dir(&cancel_directory);
+                return Err(error);
+            }
+        };
+        args.extend([
+            "--progress".into(),
+            "--cancel-file".into(),
+            cancel_path,
+            "--json".into(),
+        ]);
+        let binary = self.binary.as_ref().clone();
+        let cancelled = options.cancelled.clone();
+        let progress = options.progress.clone();
+        let result = task::spawn_blocking(move || {
+            run_json_with_transfer(&binary, command, &args, cancelled, progress, cancel_file)
+        })
+        .await
+        .map_err(|_| {
+            OpxError::new(
+                "SDK_WORKER_FAILED",
+                "Managed-storage transfer worker failed.",
+            )
+        })?;
+        let _ = fs::remove_dir(cancel_directory);
+        result
+    }
 }
 
 pub struct SystemApi {
@@ -863,6 +900,254 @@ impl StorageApi {
             client: self.client.clone(),
             binding,
         })
+    }
+    pub async fn managed_capabilities(
+        &self,
+        server_id: Uuid,
+    ) -> Result<ManagedStorageCapabilities> {
+        self.client
+            .typed(
+                vec![
+                    "managed-storage".into(),
+                    "capabilities".into(),
+                    server_id.to_string(),
+                    "--json".into(),
+                ],
+                "storage managed capabilities",
+            )
+            .await
+    }
+    pub async fn open_managed(
+        &self,
+        app_id: &str,
+        server_id: Uuid,
+        storage_class: Option<&str>,
+    ) -> Result<ManagedAppStorage> {
+        validate_app_id(app_id)?;
+        if !self
+            .client
+            .servers()
+            .await?
+            .iter()
+            .any(|server| server.id == server_id)
+        {
+            return Err(OpxError::new(
+                "SERVER_NOT_FOUND",
+                "The selected server is not currently registered in OPX Connect.",
+            ));
+        }
+        let capabilities = self.managed_capabilities(server_id).await?;
+        if !capabilities.available || capabilities.protocol_version != 1 {
+            return Err(OpxError::new(
+                "OPX_MANAGED_STORAGE_UNSUPPORTED",
+                "The selected server does not offer a compatible OPX managed-storage service.",
+            ));
+        }
+        let class = storage_class.unwrap_or("default");
+        if !capabilities
+            .storage_classes
+            .iter()
+            .any(|available| available == class)
+        {
+            return Err(OpxError::new(
+                "OPX_STORAGE_CLASS_UNAVAILABLE",
+                "The requested storage class is not currently available on this server.",
+            ));
+        }
+        let mut args = vec![
+            "managed-storage".into(),
+            "open".into(),
+            server_id.to_string(),
+            app_id.into(),
+        ];
+        if let Some(class) = storage_class {
+            args.extend(["--storage-class".into(), class.into()]);
+        }
+        args.push("--json".into());
+        let binding: ManagedNamespaceBinding =
+            self.client.typed(args, "storage managed open").await?;
+        Ok(ManagedAppStorage {
+            client: self.client.clone(),
+            server_id,
+            app_id: app_id.to_owned(),
+            storage_class: binding.storage_class,
+            namespace_id: binding.namespace_id,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ManagedStorageCapabilities {
+    pub protocol_version: u64,
+    pub available: bool,
+    pub operations: Vec<String>,
+    pub storage_classes: Vec<String>,
+    pub authorization_boundary: Option<String>,
+    pub maximum_concurrent_transfers: Option<usize>,
+    pub maximum_object_bytes: Option<u64>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ManagedNamespaceBinding {
+    namespace_id: String,
+    app_id: String,
+    storage_class: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ManagedObject {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub available: bool,
+    #[serde(default)]
+    pub lifecycle_state: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ManagedObjectPage {
+    pub objects: Vec<ManagedObject>,
+    pub next_after: Option<String>,
+    pub limit: u16,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ManagedUploadResult {
+    pub transfer_id: Uuid,
+    pub object_id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub state: String,
+}
+pub struct ManagedAppStorage {
+    client: OpxConnect,
+    server_id: Uuid,
+    app_id: String,
+    storage_class: String,
+    namespace_id: String,
+}
+impl ManagedAppStorage {
+    pub fn namespace_id(&self) -> &str {
+        &self.namespace_id
+    }
+    pub fn storage_class(&self) -> &str {
+        &self.storage_class
+    }
+    pub async fn list(
+        &self,
+        after_name: Option<&str>,
+        limit: Option<u16>,
+    ) -> Result<ManagedObjectPage> {
+        let mut args = vec![
+            "managed-storage".into(),
+            "list".into(),
+            self.server_id.to_string(),
+            self.app_id.clone(),
+        ];
+        if let Some(name) = after_name {
+            args.extend(["--after-name".into(), name.into()]);
+        }
+        if let Some(limit) = limit {
+            args.extend(["--limit".into(), limit.to_string()]);
+        }
+        args.push("--json".into());
+        self.client.typed(args, "storage managed list").await
+    }
+    pub async fn stat(&self, name: &str) -> Result<ManagedObject> {
+        self.client
+            .typed(
+                vec![
+                    "managed-storage".into(),
+                    "stat".into(),
+                    self.server_id.to_string(),
+                    self.app_id.clone(),
+                    name.into(),
+                    "--json".into(),
+                ],
+                "storage managed stat",
+            )
+            .await
+    }
+    pub async fn upload(
+        &self,
+        local: impl AsRef<Path>,
+        name: &str,
+        options: TransferOptions,
+    ) -> Result<ManagedUploadResult> {
+        let path = local_path_argument(local.as_ref())?;
+        let args = vec![
+            "managed-storage".into(),
+            "upload".into(),
+            self.server_id.to_string(),
+            self.app_id.clone(),
+            name.into(),
+            path,
+            "--storage-class".into(),
+            self.storage_class.clone(),
+        ];
+        self.client
+            .managed_transfer(args, "storage managed upload", options)
+            .await
+    }
+    pub async fn download(
+        &self,
+        name: &str,
+        local: impl AsRef<Path>,
+        options: TransferOptions,
+    ) -> Result<ManagedObject> {
+        let path = local_path_argument(local.as_ref())?;
+        let args = vec![
+            "managed-storage".into(),
+            "download".into(),
+            self.server_id.to_string(),
+            self.app_id.clone(),
+            name.into(),
+            path,
+        ];
+        self.client
+            .managed_transfer(args, "storage managed download", options)
+            .await
+    }
+    pub async fn delete(&self, name: &str) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "managed-storage".into(),
+                    "delete".into(),
+                    self.server_id.to_string(),
+                    self.app_id.clone(),
+                    name.into(),
+                    "--json".into(),
+                ],
+                "storage managed delete",
+            )
+            .await
+    }
+    pub async fn transfer_status(&self, id: Uuid) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "managed-storage".into(),
+                    "transfer-status".into(),
+                    self.server_id.to_string(),
+                    self.app_id.clone(),
+                    id.to_string(),
+                    "--json".into(),
+                ],
+                "storage managed transfer-status",
+            )
+            .await
+    }
+    pub async fn diagnostics(&self) -> Result<Value> {
+        self.client
+            .request(
+                vec![
+                    "managed-storage".into(),
+                    "diagnostics".into(),
+                    self.server_id.to_string(),
+                    "--json".into(),
+                ],
+                "storage managed diagnostics",
+            )
+            .await
     }
 }
 impl AppStorage {
@@ -1737,14 +2022,14 @@ fn run_json_with_timeout(
         .cloned()
         .ok_or_else(|| invalid_response("data"))
 }
-fn run_json_with_transfer(
+fn run_json_with_transfer<T: DeserializeOwned>(
     binary: &Path,
     command: &str,
     args: &[String],
     cancelled: Arc<AtomicBool>,
     progress: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
     cancel_file: PathBuf,
-) -> Result<TransferResult> {
+) -> Result<T> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = run_process_with_progress(
         binary,

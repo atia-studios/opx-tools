@@ -25,6 +25,7 @@ pub fn run() {
             commands::read_text_file,
             commands::upload_file,
             commands::download_file,
+            commands::managed_storage_operation,
             commands::create_directory,
             commands::delete_remote_entry,
             commands::rename_remote_entry

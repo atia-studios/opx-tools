@@ -1,5 +1,10 @@
 [workspace]
-members = ["tools/opx-connect", "sdk/rust/opx-connect-sdk"]
+members = [
+    "tools/opx-connect",
+    "tools/opx-connect-protocol",
+    "tools/opx-connect-server",
+    "sdk/rust/opx-connect-sdk",
+]
 resolver = "3"
 
 [profile.release]

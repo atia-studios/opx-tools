@@ -1,5 +1,5 @@
 import { OpxError } from "./errors.js";
-import type { Capabilities, DirectoryListing, NewSyncProfile, OpxInfo, OpxOperation, OpxTransport, ServerProfile, StorageBinding, TransferOptions, TransferResult } from "./types.js";
+import type { Capabilities, DirectoryListing, ManagedStorageCapabilities, ManagedStorageObject, ManagedStoragePage, ManagedUploadResult, NewSyncProfile, OpxInfo, OpxOperation, OpxTransport, ServerProfile, StorageBinding, TransferOptions, TransferResult } from "./types.js";
 
 export interface OpxConnectOptions { executablePath?: string; transport?: OpxTransport }
 export interface SystemInformation { version: string; capabilities: Capabilities }
@@ -126,6 +126,36 @@ class StorageApi {
     }
     return new AppStorage(this.transport, binding);
   }
+  async managedCapabilities(serverId: string): Promise<ManagedStorageCapabilities> {
+    if (!isUuid(serverId)) throw new OpxError("SERVER_ID_INVALID", "Select a registered server using its UUID.");
+    return this.transport.request({ kind: "storage.managedCapabilities", serverId });
+  }
+  async openManaged(options: { appId: string; serverId: string; storageClass?: string }): Promise<ManagedAppStorage> {
+    validateAppId(options.appId);
+    if (!isUuid(options.serverId)) throw new OpxError("SERVER_ID_INVALID", "Select a registered server using its UUID.");
+    const registered = await new ServersApi(this.transport).list();
+    if (!registered.some((server) => server.id === options.serverId)) throw new OpxError("SERVER_NOT_FOUND", "The selected server is not currently registered in OPX Connect.");
+    const capabilities = await this.managedCapabilities(options.serverId);
+    if (!capabilities.available || capabilities.protocol_version !== 1) throw new OpxError("OPX_MANAGED_STORAGE_UNSUPPORTED", "The selected server does not offer a compatible OPX managed-storage service.");
+    const storageClass = options.storageClass ?? "default";
+    if (!capabilities.storage_classes.includes(storageClass)) throw new OpxError("OPX_STORAGE_CLASS_UNAVAILABLE", "The requested storage class is not currently available on this server.");
+    const binding = await this.transport.request<{ app_id: string; namespace_id: string; storage_class: string }>({ kind: "storage.openManaged", serverId: options.serverId, appId: options.appId, storageClass });
+    return new ManagedAppStorage(this.transport, options.serverId, options.appId, binding.storage_class, binding.namespace_id);
+  }
+}
+export class ManagedAppStorage {
+  constructor(private readonly transport: OpxTransport, readonly serverId: string, readonly appId: string, readonly storageClass: string, readonly namespaceId: string) {}
+  list(options: { afterName?: string; limit?: number } = {}): Promise<ManagedStoragePage> { return this.transport.request({ kind: "storage.managedList", serverId: this.serverId, appId: this.appId, ...options }); }
+  stat(name: string): Promise<ManagedStorageObject> { return this.transport.request({ kind: "storage.managedStat", serverId: this.serverId, appId: this.appId, name }); }
+  upload(localPath: string, name: string, options: { expectedSha256?: string; onProgress?: (progress: { bytes_transferred: number; total_bytes: number | null }) => void; signal?: AbortSignal } = {}): Promise<ManagedUploadResult> {
+    return this.transport.request({ kind: "storage.managedUpload", serverId: this.serverId, appId: this.appId, name, localPath, storageClass: this.storageClass, ...options });
+  }
+  download(name: string, localPath: string, options: { onProgress?: (progress: { bytes_transferred: number; total_bytes: number | null }) => void; signal?: AbortSignal } = {}): Promise<ManagedStorageObject> {
+    return this.transport.request({ kind: "storage.managedDownload", serverId: this.serverId, appId: this.appId, name, localPath, ...options });
+  }
+  delete(name: string): Promise<unknown> { return this.transport.request({ kind: "storage.managedDelete", serverId: this.serverId, appId: this.appId, name }); }
+  transferStatus(transferId: string): Promise<unknown> { return this.transport.request({ kind: "storage.managedTransferStatus", serverId: this.serverId, appId: this.appId, transferId }); }
+  diagnostics(): Promise<unknown> { return this.transport.request({ kind: "storage.managedDiagnostics", serverId: this.serverId }); }
 }
 export class AppStorage {
   constructor(private readonly transport: OpxTransport, readonly binding: StorageBinding) {}

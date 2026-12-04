@@ -81,6 +81,20 @@ export class NodeOpxTransport implements OpxTransport {
     }
     if (operation.kind === "storage.readBindings") return this.readBindings() as Promise<T>;
     if (operation.kind === "storage.writeBindings") return this.writeBindings(operation.bindings) as Promise<T>;
+    if (operation.kind === "storage.managedCapabilities") return this.json<T>("storage managed capabilities", ["managed-storage", "capabilities", operation.serverId, "--json"]);
+    if (operation.kind === "storage.openManaged") return this.json<T>("storage managed open", ["managed-storage", "open", operation.serverId, operation.appId, "--storage-class", operation.storageClass, "--json"]);
+    if (operation.kind === "storage.managedList") return this.json<T>("storage managed list", ["managed-storage", "list", operation.serverId, operation.appId, ...(operation.afterName ? ["--after-name", operation.afterName] : []), ...(operation.limit === undefined ? [] : ["--limit", String(operation.limit)]), "--json"]);
+    if (operation.kind === "storage.managedStat") return this.json<T>("storage managed stat", ["managed-storage", "stat", operation.serverId, operation.appId, operation.name, "--json"]);
+    if (operation.kind === "storage.managedDelete") return this.json<T>("storage managed delete", ["managed-storage", "delete", operation.serverId, operation.appId, operation.name, "--json"]);
+    if (operation.kind === "storage.managedTransferStatus") return this.json<T>("storage managed transfer-status", ["managed-storage", "transfer-status", operation.serverId, operation.appId, operation.transferId, "--json"]);
+    if (operation.kind === "storage.managedDiagnostics") return this.json<T>("storage managed diagnostics", ["managed-storage", "diagnostics", operation.serverId, "--json"]);
+    if (operation.kind === "storage.managedUpload") {
+      const args = ["managed-storage", "upload", operation.serverId, operation.appId, operation.name, operation.localPath, "--storage-class", operation.storageClass, "--progress", ...(operation.expectedSha256 ? ["--expected-sha256", operation.expectedSha256] : []), "--json"];
+      return this.transfer<T>(args, "storage managed upload", operation.options);
+    }
+    if (operation.kind === "storage.managedDownload") {
+      return this.transfer<T>(["managed-storage", "download", operation.serverId, operation.appId, operation.name, operation.localPath, "--progress", "--json"], "storage managed download", operation.options);
+    }
     if (operation.kind === "files.createText") {
       const bytes = Buffer.from(operation.content, "utf8");
       if (bytes.byteLength > 1024 * 1024) throw new OpxError("APP_STORAGE_JSON_TOO_LARGE", "Application JSON records are limited to 1 MiB.");
@@ -308,7 +322,7 @@ async function acquireStorageLock(directory: string): Promise<string> {
   }
 }
 
-function commandFor(operation: Exclude<OpxOperation, { kind: "storage.readBindings" | "storage.writeBindings" | "sync.initialize" | "files.uploadVerified" | "files.downloadVerified" }>): { expected: string; args: string[] } {
+function commandFor(operation: Exclude<OpxOperation, { kind: "storage.readBindings" | "storage.writeBindings" | "storage.managedCapabilities" | "storage.openManaged" | "storage.managedList" | "storage.managedStat" | "storage.managedUpload" | "storage.managedDownload" | "storage.managedDelete" | "storage.managedTransferStatus" | "storage.managedDiagnostics" | "sync.initialize" | "files.uploadVerified" | "files.downloadVerified" }>): { expected: string; args: string[] } {
   switch (operation.kind) {
     case "system.info": return { expected: "capabilities", args: ["capabilities", "--json"] };
     case "servers.list": return { expected: "list", args: ["list", "--json"] };

@@ -1,0 +1,33 @@
+[Unit]
+Description=OPX Connect managed storage service
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=opx-connect-server
+Group=opx-connect-storage
+UMask=0007
+StateDirectory=opx-connect-server
+StateDirectoryMode=0700
+RuntimeDirectory=opx-connect-server
+RuntimeDirectoryMode=0750
+WorkingDirectory=/var/lib/opx-connect-server
+ExecStart=/usr/local/sbin/opx-connect-server --config /etc/opx-connect-server/server.toml serve
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGTERM
+TimeoutStopSec=60s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
