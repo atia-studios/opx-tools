@@ -7,6 +7,6 @@
   "exports": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": ["dist"],
-  "scripts": { "build": "tsc -p tsconfig.json", "prepack": "npm run build" },
+  "scripts": { "build": "tsc -p tsconfig.json", "test:managed-acceptance": "npm run build && node test/managed-storage-acceptance.mjs", "prepack": "npm run build" },
   "devDependencies": { "@types/node": "^22.0.0", "typescript": "~5.9.3" }
 }

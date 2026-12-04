@@ -58,6 +58,12 @@ impl ServerConfig {
                 "max_concurrent_connections must be between 1 and 128",
             ));
         }
+        if !(1..=86_400).contains(&self.client_idle_timeout_seconds) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "client_idle_timeout_seconds must be between 1 and 86400",
+            ));
+        }
         if !self.database_path.starts_with(&self.state_dir) || self.database_path == self.state_dir
         {
             return Err(io::Error::new(
@@ -124,5 +130,27 @@ impl ServerConfig {
         #[cfg(not(unix))]
         fs::write(path, text)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerConfig;
+
+    #[test]
+    fn idle_timeout_must_be_bounded_and_nonzero() {
+        assert!(ServerConfig::default().validate().is_ok());
+
+        let zero_timeout = ServerConfig {
+            client_idle_timeout_seconds: 0,
+            ..ServerConfig::default()
+        };
+        assert!(zero_timeout.validate().is_err());
+
+        let excessive_timeout = ServerConfig {
+            client_idle_timeout_seconds: 86_401,
+            ..ServerConfig::default()
+        };
+        assert!(excessive_timeout.validate().is_err());
     }
 }

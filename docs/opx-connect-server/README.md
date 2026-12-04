@@ -12,14 +12,22 @@ The SSH host key continues to be verified by OPX Connect's existing trust store,
 
 ## Linux installation
 
-The daemon is Linux-first. The following commands build and install from a source checkout. Review them for the target host before running; they are examples, not an automated installer. They do not format, mount, chown or delete existing disks.
+The daemon is Linux-first. Build on a Linux machine matching the Ubuntu server architecture, then transfer the release daemon and reviewed service files. The bridge is the daemon binary's fixed `ssh-bridge` subcommand; it is not a separate executable.
+
+On the Linux build machine, from the repository checkout:
 
 ```sh
-cargo build --release -p opx-connect-server -p opx-connect
+cargo build --locked --release -p opx-connect-server
+scp target/release/opx-connect-server tools/opx-connect-server/deploy/opx-connect-server.service tools/opx-connect-server/deploy/80-opx-connect-server.conf ADMIN@UBUNTU_SERVER:/tmp/
+```
+
+On the Ubuntu server, review the uploaded files and run the following as an administrator. These commands install explicit files only; they do not format, mount, chown or delete any disk.
+
+```sh
 sudo groupadd --system opx-connect-storage
 sudo useradd --system --gid opx-connect-storage --home-dir /var/lib/opx-connect-server --shell /usr/sbin/nologin opx-connect-server
-sudo install -D -o root -g root -m 0755 target/release/opx-connect-server /usr/local/sbin/opx-connect-server
-sudo install -D -o root -g root -m 0644 tools/opx-connect-server/deploy/opx-connect-server.service /etc/systemd/system/opx-connect-server.service
+sudo install -D -o root -g root -m 0755 /tmp/opx-connect-server /usr/local/sbin/opx-connect-server
+sudo install -D -o root -g root -m 0644 /tmp/opx-connect-server.service /etc/systemd/system/opx-connect-server.service
 sudo install -d -o root -g root -m 0755 /etc/opx-connect-server
 sudo tee /etc/opx-connect-server/server.toml >/dev/null <<'EOF'
 state_dir = "/var/lib/opx-connect-server"
@@ -32,6 +40,8 @@ sudo chmod 0644 /etc/opx-connect-server/server.toml
 sudo install -d -o opx-connect-server -g opx-connect-storage -m 0700 /var/lib/opx-connect-server
 sudo -u opx-connect-server /usr/local/sbin/opx-connect-server --config /etc/opx-connect-server/server.toml init
 ```
+
+`client_idle_timeout_seconds` is an inactivity limit for each socket read/write, not a total transfer-duration limit. The default is 300 seconds; valid values are 1–86400. Progressing streams keep refreshing the timeout, while a client that stops sending or receiving data is disconnected and its worker slot is released.
 
 `init` initializes SQLite from the existing configuration without overwriting it. It creates a default config only if the specified config path is absent. Inspect `/etc/opx-connect-server/server.toml`; config paths must be absolute, the database path must be under `state_dir`, and the socket must be outside it. Keep the config root-owned and not writable by SSH users.
 
@@ -51,7 +61,9 @@ The exact paths and class labels are administrator choices. Registration creates
 Register the SSH subsystem without replacing the server's existing SSH settings. First inspect `/etc/ssh/sshd_config` and its `Include` directives. If the daemon includes `/etc/ssh/sshd_config.d/*.conf` and no subsystem with this name already exists, install the provided snippet and validate before reloading:
 
 ```sh
-sudo install -D -o root -g root -m 0644 tools/opx-connect-server/deploy/80-opx-connect-server.conf /etc/ssh/sshd_config.d/80-opx-connect-server.conf
+sudo test ! -e /etc/ssh/sshd_config.d/80-opx-connect-server.conf
+sudo cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.before-opx-managed-storage
+sudo install -D -o root -g root -m 0644 /tmp/80-opx-connect-server.conf /etc/ssh/sshd_config.d/80-opx-connect-server.conf
 sudo sshd -t
 sudo systemctl reload ssh
 ```
@@ -72,6 +84,26 @@ sudo systemctl enable --now opx-connect-server.service
 sudo systemctl status opx-connect-server.service
 sudo -u opx-connect-server /usr/local/sbin/opx-connect-server --config /etc/opx-connect-server/server.toml status
 ```
+
+## Update the local OPX Connect client
+
+On the user's Mac or Linux workstation, build and install the matching client from the same reviewed repository revision. This updates the current user's OPX executable while preserving its server registry and SSH identity configuration:
+
+```sh
+cargo build --locked --release -p opx-connect
+./install-local-opx-connect.sh
+opx-connect --version
+opx-connect list --json
+```
+
+Use the existing guided setup (`opx-connect add`) only if the server is not already registered. For a previously registered server, inspect the UUID from `opx-connect list --json` and test only managed capability discovery:
+
+```sh
+opx-connect managed-storage capabilities SERVER_UUID --json
+opx-connect managed-storage open SERVER_UUID com.opx.business --storage-class default --json
+```
+
+The capabilities command reports `OPX_MANAGED_STORAGE_UNSUPPORTED` for a normal SSH server without the subsystem; ordinary SFTP commands remain available. Do not switch existing root-bound bindings automatically.
 
 ## Administration
 
@@ -129,6 +161,17 @@ SQLite and the filesystem cannot commit atomically. The daemon records each tran
 
 Back up `/var/lib/opx-connect-server/metadata.sqlite3` (including SQLite WAL-safe backups; stop the daemon or use SQLite's online backup mechanism) **and** each registered volume's `.opx-connect-managed` content. Metadata-only backups do not restore file contents. Store backups independently from the disks the metadata describes. After restore, verify volume IDs and filesystem identity before serving applications.
 
-To remove the service without deleting data, stop/disable its systemd unit, remove only the SSH subsystem directive/snippet you added, and uninstall the binary/unit/account only after reviewing their use. Keep the SQLite database and every registered volume's `.opx-connect-managed` directory. Do not run recursive cleanup on a mount or remove a volume registration to reclaim data.
+Rollback the service without deleting its catalog or file contents:
+
+```sh
+sudo systemctl disable --now opx-connect-server.service
+sudo rm -f /etc/ssh/sshd_config.d/80-opx-connect-server.conf
+sudo sshd -t && sudo systemctl reload ssh
+sudo rm -f /etc/systemd/system/opx-connect-server.service
+sudo systemctl daemon-reload
+sudo rm -f /usr/local/sbin/opx-connect-server
+```
+
+If SSH validation fails, do not reload; restore only the reviewed SSH configuration backup or remove the added subsystem snippet and validate again. These commands deliberately leave `/var/lib/opx-connect-server`, the service account/group, every registered volume's `.opx-connect-managed` content, and all unrelated SSH settings intact. Remove the account or group only after checking they are unused; do not recursively delete a mount or remove a volume registration to reclaim data.
 
 This is a single-server foundation: no replication, high availability, migration between volumes, resumable transfer, versioning, deduplication, or per-app isolation for shared SSH UIDs. The initial SDK component cannot automatically install a server service. Systemd and OpenSSH commands above must be reviewed for the target distribution; exact authorization and mount setup remain administrator responsibilities. Do not use a normal data directory in place of a real mount to claim missing-mount protection has been verified.

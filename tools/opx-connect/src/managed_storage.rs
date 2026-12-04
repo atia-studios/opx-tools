@@ -281,7 +281,7 @@ pub fn run(root: &Path, action: ManagedAction) -> Result<Value> {
     .map_err(|error| map_error(error, command))
 }
 
-fn trusted_profile<'a>(root: &Path, server_id: &str) -> Result<(config::Profile, ssh::TrustStore)> {
+fn trusted_profile(root: &Path, server_id: &str) -> Result<(config::Profile, ssh::TrustStore)> {
     let id = Uuid::parse_str(server_id)
         .map_err(|_| local_error("SERVER_ID_INVALID", "Use a registered server UUID."))?;
     let (_, registry) = config::load(root)?;

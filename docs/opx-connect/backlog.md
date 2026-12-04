@@ -25,5 +25,6 @@ The immediate macOS-to-Linux operational path is prioritized. The following work
 - Explicit conflict-copy/resolution workflow; conflicts are currently left for manual resolution.
 - More filesystem-specific testing for case-folding, Unicode normalization, permissions and active-file writes.
 - Cross-platform folder synchronization and managed SFTP transport reuse.
+- Managed-transfer progress callbacks and cancellation support in the OPX Files Tauri adapter; it currently returns `OPX_UNSUPPORTED_OPERATION` when either is requested.
 
 These are deferred follow-ups, not blockers for the focused macOS/Linux usage described in the installation guide. Public publication and releases remain out of scope.

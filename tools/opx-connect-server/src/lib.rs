@@ -586,6 +586,12 @@ fn peer_uid(_stream: &UnixStream) -> io::Result<u32> {
 }
 
 fn handle_connection(config: Arc<config::ServerConfig>, mut stream: UnixStream) {
+    let idle_timeout = std::time::Duration::from_secs(config.client_idle_timeout_seconds);
+    if stream.set_read_timeout(Some(idle_timeout)).is_err()
+        || stream.set_write_timeout(Some(idle_timeout)).is_err()
+    {
+        return;
+    }
     let uid = match peer_uid(&stream) {
         Ok(uid) => uid,
         Err(_) => return,
@@ -613,13 +619,15 @@ fn handle_connection(config: Arc<config::ServerConfig>, mut stream: UnixStream) 
         } => {
             let result = upload(
                 config.as_ref(),
-                uid,
-                &app_id,
-                &name,
-                storage_class.as_deref(),
-                transfer_id,
-                size_bytes,
-                expected_sha256.as_deref(),
+                UploadRequest {
+                    uid,
+                    app_id: &app_id,
+                    name: &name,
+                    storage_class: storage_class.as_deref(),
+                    transfer_id,
+                    size: size_bytes,
+                    expected_sha: expected_sha256.as_deref(),
+                },
                 &mut stream,
             );
             match result {
@@ -808,17 +816,29 @@ struct UploadPlan {
     size: u64,
     name: String,
 }
-fn upload(
-    config: &config::ServerConfig,
+struct UploadRequest<'a> {
     uid: u32,
-    app_id: &str,
-    name: &str,
-    storage_class: Option<&str>,
+    app_id: &'a str,
+    name: &'a str,
+    storage_class: Option<&'a str>,
     transfer_id: Uuid,
     size: u64,
-    expected_sha: Option<&str>,
+    expected_sha: Option<&'a str>,
+}
+fn upload(
+    config: &config::ServerConfig,
+    request: UploadRequest<'_>,
     input: &mut UnixStream,
 ) -> Result<Value, ServerError> {
+    let UploadRequest {
+        uid,
+        app_id,
+        name,
+        storage_class,
+        transfer_id,
+        size,
+        expected_sha,
+    } = request;
     validate_name(name)?;
     if config.max_object_bytes.is_some_and(|limit| size > limit) {
         return Err(ServerError::new(
@@ -1252,18 +1272,20 @@ fn diagnostics_for_uid(connection: &Connection, uid: u32) -> Result<Value, Serve
     Ok(json!({"volumes":volumes,"active_transfers":active,"pending_deletions":unresolved}))
 }
 
+type RecoveryOperation = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    u64,
+    String,
+    Option<String>,
+);
+
 fn recover(config: &config::ServerConfig) -> Result<Value, ServerError> {
     let mut connection = db_open(config)?;
-    let operations: Vec<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        u64,
-        String,
-        Option<String>,
-    )> = {
+    let operations: Vec<RecoveryOperation> = {
         let mut statement=connection.prepare("SELECT id,namespace_id,volume_id,logical_name,physical_key,size_bytes,state,sha256 FROM transfers WHERE state IN ('receiving','verified','finalized','failed') ORDER BY created_at,id")?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -1554,6 +1576,6 @@ pub fn ssh_bridge(socket_path: &Path) -> Result<(), ServerError> {
     });
     let mut stdout = io::stdout().lock();
     let _ = io::copy(&mut socket, &mut stdout);
-    let _ = writer.join();
+    drop(writer);
     Ok(())
 }

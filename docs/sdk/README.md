@@ -23,7 +23,7 @@ Node.js consumers install the private v0.2.0 package from GitHub Packages after 
 npm install @atia-studios/opx-connect@0.2.0 --registry=https://npm.pkg.github.com
 ```
 
-The SDK is Node/native-adapter oriented, not a browser SDK. Start with [Getting started](getting-started.md). Other references: [API reference](api-reference.md), [application storage](application-storage.md), [error codes](errors.md), [security model](security.md), [OPX Business integration](opx-business-integration.md), and the [release verification report](release-verification.md).
+The SDK is Node/native-adapter oriented, not a browser SDK. Start with [Getting started](getting-started.md). Other references: [API reference](api-reference.md), [application storage](application-storage.md), [agent integration handover](AGENT_INTEGRATION.md), [error codes](errors.md), [security model](security.md), [OPX Business integration](opx-business-integration.md), and the [release verification report](release-verification.md).
 
 ## Validation status
 

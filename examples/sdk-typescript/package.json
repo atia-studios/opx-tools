@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "scripts": { "build": "tsc -p tsconfig.json" },
-  "dependencies": { "@atia-studios/opx-connect": "0.2.0" },
+  "dependencies": { "@atia-studios/opx-connect": "file:../../sdk/typescript" },
   "devDependencies": { "@types/node": "^22.0.0", "typescript": "~5.9.3" }
 }

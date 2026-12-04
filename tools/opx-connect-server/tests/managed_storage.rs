@@ -30,17 +30,28 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::new_with_limits(300, 4)
+    }
+
+    fn new_with_timeout(client_idle_timeout_seconds: u64) -> Self {
+        Self::new_with_limits(client_idle_timeout_seconds, 1)
+    }
+
+    fn new_with_limits(
+        client_idle_timeout_seconds: u64,
+        max_concurrent_connections: usize,
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let config = ServerConfig {
             state_dir: root.join("state"),
             database_path: root.join("state/metadata.sqlite3"),
             socket_path: root.join("run/storage.sock"),
-            max_concurrent_connections: 4,
+            max_concurrent_connections,
             max_object_bytes: None,
-            client_idle_timeout_seconds: 300,
+            client_idle_timeout_seconds,
         };
-        fs::create_dir_all(&config.socket_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(config.socket_path.parent().unwrap()).unwrap();
         let config_path = root.join("server.toml");
         ServerConfig::save_new(&config_path, &config).unwrap();
         initialize(&config).unwrap();
@@ -80,12 +91,22 @@ impl Fixture {
     fn wait_ready(&self) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if UnixStream::connect(&self.config.socket_path).is_ok() {
-                return;
+            if let Ok(mut stream) = UnixStream::connect(&self.config.socket_path) {
+                let request = Request {
+                    version: VERSION,
+                    request_id: Uuid::new_v4(),
+                    operation: Operation::Capabilities,
+                };
+                if write_frame(&mut stream, &request).is_ok()
+                    && stream.shutdown(std::net::Shutdown::Write).is_ok()
+                    && read_frame(&mut stream).is_ok()
+                {
+                    return;
+                }
             }
             thread::sleep(Duration::from_millis(20));
         }
-        panic!("managed storage daemon did not create its socket");
+        panic!("managed storage daemon did not become ready");
     }
 
     fn restart(&mut self) {
@@ -153,6 +174,112 @@ impl Drop for Fixture {
             let _ = self.child.wait();
         }
     }
+}
+
+#[test]
+fn idle_client_is_closed_and_active_transfer_progress_resets_timeout() {
+    let fixture = Fixture::new_with_timeout(2);
+    let mut idle = UnixStream::connect(&fixture.config.socket_path).unwrap();
+    idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(idle.read(&mut byte).unwrap(), 0);
+
+    let mut stalled_upload = UnixStream::connect(&fixture.config.socket_path).unwrap();
+    stalled_upload
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write_frame(
+        &mut stalled_upload,
+        &Request {
+            version: VERSION,
+            request_id: Uuid::new_v4(),
+            operation: Operation::Upload {
+                app_id: "com.opx.integration".to_owned(),
+                name: "slow/stalled.bin".to_owned(),
+                storage_class: Some("default".to_owned()),
+                transfer_id: Uuid::new_v4(),
+                size_bytes: 8,
+                expected_sha256: None,
+            },
+        },
+    )
+    .unwrap();
+    stalled_upload.write_all(b"half").unwrap();
+    let stalled: Response =
+        serde_json::from_slice(&read_frame(&mut stalled_upload).unwrap()).unwrap();
+    assert_eq!(
+        stalled.error.unwrap().code,
+        "OPX_STORAGE_TRANSFER_INTERRUPTED"
+    );
+    let reservations: i64 = Connection::open(&fixture.config.database_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM capacity_reservations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(reservations, 0);
+
+    let payload = b"abcdefgh";
+    let mut upload = UnixStream::connect(&fixture.config.socket_path).unwrap();
+    upload
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write_frame(
+        &mut upload,
+        &Request {
+            version: VERSION,
+            request_id: Uuid::new_v4(),
+            operation: Operation::Upload {
+                app_id: "com.opx.integration".to_owned(),
+                name: "slow/progress.bin".to_owned(),
+                storage_class: Some("default".to_owned()),
+                transfer_id: Uuid::new_v4(),
+                size_bytes: payload.len() as u64,
+                expected_sha256: None,
+            },
+        },
+    )
+    .unwrap();
+    upload.write_all(&payload[..4]).unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    upload.write_all(&payload[4..]).unwrap();
+    upload.shutdown(std::net::Shutdown::Write).unwrap();
+    let response: Response = serde_json::from_slice(&read_frame(&mut upload).unwrap()).unwrap();
+    assert!(
+        response.error.is_none(),
+        "active upload was timed out: {response:?}"
+    );
+    assert_eq!(response.data.unwrap()["size_bytes"], payload.len());
+
+    let capacity_released = fixture.request(Operation::Capabilities, &[]);
+    assert!(capacity_released.error.is_none());
+
+    let mut bridge = Command::new(env!("CARGO_BIN_EXE_opx-connect-server"))
+        .args([
+            "ssh-bridge",
+            "--socket",
+            fixture.config.socket_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let bridge_stdin = bridge.stdin.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = bridge.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = bridge.kill();
+            let _ = bridge.wait();
+            panic!("SSH bridge stayed alive after its idle daemon connection timed out");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    drop(bridge_stdin);
+    assert!(status.success());
 }
 
 #[test]
