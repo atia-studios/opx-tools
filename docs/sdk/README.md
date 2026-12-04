@@ -1,6 +1,6 @@
 # OPX SDK v0.1
 
-Implementation: local Rust SDK at [`sdk/rust/opx-connect-sdk`](../../sdk/rust/opx-connect-sdk) and TypeScript package at [`sdk/typescript`](../../sdk/typescript). The crate and npm package are both version `0.1.0` and are intentionally not published. OPX Files retains its existing subprocess integration pending a low-risk migration; no OPX Connect engine or CLI change was needed.
+Implementation: local Rust SDK at [`sdk/rust/opx-connect-sdk`](../../sdk/rust/opx-connect-sdk) and TypeScript package at [`sdk/typescript`](../../sdk/typescript). The crate and npm package are both version `0.1.0` and are intentionally not published. OPX Files retains its existing subprocess integration; no migration is included in this milestone. OPX Connect's engine behavior is unchanged; narrow JSON-mode support for connection-control commands is used by the SDK.
 
 Start with [Getting started](getting-started.md). Other references: [API reference](api-reference.md), [application storage](application-storage.md), [error codes](errors.md), [security model](security.md), and [OPX Business integration](opx-business-integration.md).
 
