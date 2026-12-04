@@ -1,5 +1,5 @@
 import { OpxError } from "./errors.js";
-import type { Capabilities, DirectoryListing, NewSyncProfile, OpxInfo, OpxOperation, OpxTransport, ServerProfile, StorageBinding } from "./types.js";
+import type { Capabilities, DirectoryListing, NewSyncProfile, OpxInfo, OpxOperation, OpxTransport, ServerProfile, StorageBinding, TransferOptions, TransferResult } from "./types.js";
 
 export interface OpxConnectOptions { executablePath?: string; transport?: OpxTransport }
 export interface SystemInformation { version: string; capabilities: Capabilities }
@@ -81,6 +81,14 @@ class FilesApi {
   async readText(path: string): Promise<unknown> { return this.transport.request({ kind: "files.readText", serverId: this.serverId, path }); }
   async upload(localPath: string, remotePath: string, options: { overwrite?: boolean } = {}): Promise<unknown> { return this.transport.request({ kind: "files.upload", serverId: this.serverId, localPath, remotePath, overwrite: options.overwrite }); }
   async download(remotePath: string, localPath: string, options: { overwrite?: boolean } = {}): Promise<unknown> { return this.transport.request({ kind: "files.download", serverId: this.serverId, remotePath, localPath, overwrite: options.overwrite }); }
+  async uploadVerified(localPath: string, remotePath: string, options: TransferOptions = {}): Promise<TransferResult> {
+    await requireCapability(this.transport, "verified_upload");
+    return this.transport.request({ kind: "files.uploadVerified", serverId: this.serverId, localPath, remotePath, options });
+  }
+  async downloadVerified(remotePath: string, localPath: string, options: TransferOptions = {}): Promise<TransferResult> {
+    await requireCapability(this.transport, "verified_download");
+    return this.transport.request({ kind: "files.downloadVerified", serverId: this.serverId, remotePath, localPath, options });
+  }
   async mkdir(path: string): Promise<unknown> { return this.transport.request({ kind: "files.mkdir", serverId: this.serverId, path }); }
 }
 class SyncApi {
@@ -129,6 +137,49 @@ export class AppStorage {
   async mkdir(path: string): Promise<unknown> { return this.transport.request({ kind: "files.mkdir", serverId: this.binding.serverId, path: this.path(path) }); }
   async upload(localPath: string, relativePath: string): Promise<unknown> { return this.transport.request({ kind: "files.upload", serverId: this.binding.serverId, localPath, remotePath: this.path(relativePath) }); }
   async download(relativePath: string, localPath: string): Promise<unknown> { return this.transport.request({ kind: "files.download", serverId: this.binding.serverId, remotePath: this.path(relativePath), localPath }); }
+  async listScoped(path = "."): Promise<DirectoryListing> {
+    await requireCapability(this.transport, "storage_scope_version");
+    validateRelativePath(path);
+    return this.transport.request({ kind: "files.list", serverId: this.binding.serverId, path, storageRoot: this.binding.remoteRoot });
+  }
+  async mkdirScoped(path: string): Promise<unknown> {
+    await requireCapability(this.transport, "storage_scope_version");
+    validateRelativePath(path);
+    return this.transport.request({ kind: "files.mkdir", serverId: this.binding.serverId, path, storageRoot: this.binding.remoteRoot });
+  }
+  async uploadVerified(localPath: string, relativePath: string, options: TransferOptions = {}): Promise<TransferResult> {
+    validateRelativePath(relativePath);
+    await requireCapability(this.transport, "storage_scope_version");
+    await requireCapability(this.transport, "verified_upload");
+    return this.transport.request({ kind: "files.uploadVerified", serverId: this.binding.serverId, localPath, remotePath: relativePath, storageRoot: this.binding.remoteRoot, options });
+  }
+  async downloadVerified(relativePath: string, localPath: string, options: TransferOptions = {}): Promise<TransferResult> {
+    validateRelativePath(relativePath);
+    await requireCapability(this.transport, "storage_scope_version");
+    await requireCapability(this.transport, "verified_download");
+    return this.transport.request({ kind: "files.downloadVerified", serverId: this.binding.serverId, remotePath: relativePath, localPath, storageRoot: this.binding.remoteRoot, options });
+  }
+  async delete(relativePath: string): Promise<unknown> {
+    await requireCapability(this.transport, "storage_scoped_delete");
+    validateRelativePath(relativePath);
+    return this.transport.request({ kind: "files.delete", serverId: this.binding.serverId, path: relativePath, storageRoot: this.binding.remoteRoot });
+  }
+  async readJsonScoped<T>(relativePath: string): Promise<T> {
+    await requireCapability(this.transport, "storage_scope_version");
+    validateRelativePath(relativePath);
+    const result = await this.transport.request<{ content: string }>({ kind: "files.readText", serverId: this.binding.serverId, path: relativePath, storageRoot: this.binding.remoteRoot });
+    if (new TextEncoder().encode(result.content).byteLength > 1024 * 1024) throw new OpxError("APP_STORAGE_JSON_TOO_LARGE", "Application JSON records are limited to 1 MiB.");
+    try { return JSON.parse(result.content) as T; } catch { throw new OpxError("APP_STORAGE_JSON_INVALID", "The remote application record is not valid JSON."); }
+  }
+  async writeJsonVerified<T>(relativePath: string, value: T, options: TransferOptions = {}): Promise<TransferResult> {
+    await requireCapability(this.transport, "storage_scope_version");
+    await requireCapability(this.transport, "verified_upload");
+    validateRelativePath(relativePath);
+    const content = JSON.stringify(value);
+    if (content === undefined) throw new OpxError("APP_STORAGE_JSON_INVALID", "The value cannot be serialized as JSON.");
+    if (new TextEncoder().encode(content).byteLength > 1024 * 1024) throw new OpxError("APP_STORAGE_JSON_TOO_LARGE", "Application JSON records are limited to 1 MiB.");
+    return this.transport.request({ kind: "files.createText", serverId: this.binding.serverId, remotePath: relativePath, content, storageRoot: this.binding.remoteRoot, options });
+  }
   async readJson<T>(relativePath: string): Promise<T> {
     const result = await this.transport.request<{ content: string }>({ kind: "files.readText", serverId: this.binding.serverId, path: this.path(relativePath) });
     if (new TextEncoder().encode(result.content).byteLength > 1024 * 1024) throw new OpxError("APP_STORAGE_JSON_TOO_LARGE", "Application JSON records are limited to 1 MiB.");
@@ -142,8 +193,20 @@ export class AppStorage {
   }
   async replaceJson<T>(_relativePath: string, _value: T): Promise<never> { throw new OpxError("APP_STORAGE_SAFE_REPLACE_UNAVAILABLE", "Safe staged remote replacement is not available; the existing record was not overwritten."); }
 }
+async function requireCapability(transport: OpxTransport, capability: string): Promise<void> {
+  const result = await transport.request<SystemInformation | OpxInfo>({ kind: "system.info" });
+  const capabilities: Capabilities = "capabilities" in result ? result.capabilities : {
+    file_access: { available: result.file_api_available, api_version: result.file_api_version, operations: result.file_operations },
+  };
+  const files = capabilities.file_access;
+  const supported = capability === "storage_scope_version"
+    ? files?.available === true && files.storage_scope_version === 1
+    : files?.available === true && files.transfer_api_version === 2
+      && files.transfer_progress === true && files.operations.includes(capability);
+  if (!supported) throw new OpxError("OPX_UNSUPPORTED_CAPABILITY", `The installed OPX Connect engine does not support required file capability ${capability}.`);
+}
 function validStorageRoot(path: string): boolean {
-  if (!path || path.includes("\0")) return false;
+  if (!path || path.includes("\0") || path.includes("\\") || /^[a-z]:/i.test(path)) return false;
   if (path === "." || path === "/") return true;
   const relative = path.startsWith("/") ? path.slice(1) : path;
   return !relative.endsWith("/") && relative.split("/").every((part) => part !== "" && part !== "." && part !== "..");
@@ -152,6 +215,6 @@ function validateAppId(id: string): void {
   if (id.length > 255 || id.split(".").length < 2 || id.split(".").some((part) => !/^[a-z0-9_-]+$/.test(part))) throw new OpxError("APP_STORAGE_APP_ID_INVALID", "Application identifiers must be reverse-domain-style lowercase ASCII identifiers.");
 }
 function validateRelativePath(path: string): void {
-  if (!path || path.startsWith("/") || path.includes("\\") || path.includes("\0") || (path !== "." && path.split("/").some((part) => !part || part === "." || part === ".."))) throw new OpxError("APP_STORAGE_PATH_INVALID", "Application-storage paths must be unambiguous relative POSIX paths without traversal.");
+  if (!path || path.startsWith("/") || /^[a-z]:/i.test(path) || path.includes("\\") || path.includes("\0") || (path !== "." && path.split("/").some((part) => !part || part === "." || part === ".."))) throw new OpxError("APP_STORAGE_PATH_INVALID", "Application-storage paths must be unambiguous relative POSIX paths without traversal.");
 }
 function isUuid(value: string): boolean { return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value); }

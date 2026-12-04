@@ -1,6 +1,6 @@
-# OPX Connect SDK v0.1 — quick start
+# OPX Connect SDK v0.2.0 — quick start
 
-OPX Connect is the locally installed infrastructure application that owns registered servers, SSH identity references, strict host trust, direct SFTP operations, persistent connections and folder synchronization. The SDK is a typed application wrapper around its version-1 JSON CLI; it does not open a second SSH connection implementation or copy the registry.
+OPX Connect is the locally installed infrastructure application that owns registered servers, SSH identity references, strict host trust, direct SFTP operations, persistent connections and folder synchronization. The v0.2 SDK remains a typed wrapper over the version-1 JSON CLI and adds a separately advertised transfer API v2. It does not open a second SSH engine or copy the registry. Existing v0.1 APIs remain available; v0.2-only methods fail with `OPX_UNSUPPORTED_CAPABILITY` when used with an older engine.
 
 ## Rust
 
@@ -29,6 +29,21 @@ let listing = server.files().list(".").await?;
 
 For a complete runnable picker example, see [`examples/sdk-rust`](../../examples/sdk-rust). The SDK's subprocess work runs on Tokio's blocking pool; the core crate does not depend on Tauri.
 
+Verified transfers are explicit v0.2 methods. They stream through OPX Connect, report byte progress, verify SHA-256 and refuse existing destinations:
+
+```rust
+use opx_connect_sdk::TransferOptions;
+
+let result = server.files().upload_verified(
+    "./document.pdf",
+    "Documents/document.pdf",
+    TransferOptions::default().with_progress(|p| println!("{} bytes", p.bytes_transferred)),
+).await?;
+assert!(result.verified);
+```
+
+Keep a clone of `TransferOptions` and call `cancel()` to request cooperative cancellation. The Node API uses an `AbortSignal` and optional `onProgress` callback.
+
 ## TypeScript / Node.js
 
 From a trusted Node.js application, install the local package during development:
@@ -53,6 +68,14 @@ try {
 }
 ```
 
+```ts
+const result = await cloud.files.uploadVerified("./document.pdf", "Documents/document.pdf", {
+  signal: abortController.signal,
+  onProgress: ({ bytes_transferred, total_bytes }) => console.log(bytes_transferred, total_bytes),
+});
+if (!result.verified) throw new Error("Transfer verification was not reported");
+```
+
 Use `OPXConnect.create({ executablePath: "/absolute/path/to/opx-connect" })` to select a specific binary. The adapter uses `execFile`-style argument arrays, never a shell string. Discovery never downloads or installs a binary. See [`examples/sdk-typescript`](../../examples/sdk-typescript).
 
 ## Tauri
@@ -69,15 +92,15 @@ const servers = await opx.servers.list();
 const files = await opx.server(selectedId).files.list(".");
 ```
 
-The adapter's supported commands must be registered by the application's native backend. The existing OPX Files backend supplies server listing, manager status, connect/disconnect and file commands. This v0.1 adapter deliberately does not add capabilities to OPX Files; Tauri synchronization, persistent application-storage bindings and JSON creation require additional narrow native commands. Do not replace them with a generic command runner. See [`examples/sdk-tauri`](../../examples/sdk-tauri).
+The adapter's supported commands must be registered by the application's native backend. The existing OPX Files backend supplies server listing, manager status, connect/disconnect and legacy file commands. Verified transfer, progress/cancellation and storage-root-scoped operations remain explicitly unsupported until a consuming Tauri backend adds narrow native commands. This repository does not change OPX Files or grant WebView subprocess access; do not replace missing support with a generic command runner. See [`examples/sdk-tauri`](../../examples/sdk-tauri).
 
 ## Existing API coverage
 
 - System version and capabilities; manager status (including a stopped state).
 - Registered server list and actual `info` response.
 - Managed connection connect/disconnect/reconnect. The SDK returns a fresh manager status; acceptance and `connected` are distinct states. It never resumes a paused manager.
-- File list, stat, bounded UTF-8 text read, upload, download and mkdir. Upload/download preserve the CLI's default no-overwrite behavior; callers must opt into the documented non-atomic `overwrite` mode.
+- The v0.1-compatible file list/stat/read/upload/download/mkdir methods and explicit legacy overwrite methods remain. New v0.2 `uploadVerified`/`downloadVerified` provide progress, cooperative cancellation, streaming SHA-256 verification, operation-owned staging and no-overwrite finalization.
 - Sync list, create (disabled and uninitialized), plan, explicit plan approval, status, run, pause, resume and confirmed removal. The API has no separate conflicts command; inspect conflicts in the actual sync status/plan response.
-- Local application-storage binding and root-relative list/mkdir/upload/download plus bounded JSON read and exclusive JSON creation in Rust and Node.js.
+- Local application-storage bindings retain the v0.1 methods. New scoped methods validate strict relative paths and ask the engine to canonicalize the approved root, reject observed symlink components, and scope list/mkdir/read/verified transfers/delete to that root. Delete is one item only or an empty directory; it is never recursive.
 
-The CLI supports file API v1 and sync API v1. The SDK release is `0.1.0`; it independently validates CLI envelope `schema_version: 1` and capability API versions. Missing operations fail through OPX Connect's structured error response. Read [API reference](api-reference.md), [errors](errors.md), [application storage](application-storage.md), and [security](security.md) for exact limits and non-goals.
+The CLI envelope and file API remain v1; transfer features are separately advertised as transfer API v2 and storage scope v1. SDK release is `0.2.0`. Capabilities are checked before v2 calls; older engines return `OPX_UNSUPPORTED_CAPABILITY`. Read [API reference](api-reference.md), [errors](errors.md), [application storage](application-storage.md), and [security](security.md) for exact limits and non-goals.

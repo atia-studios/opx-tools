@@ -1,23 +1,29 @@
 # Application storage
 
-The v0.1 storage binding is an organizational convention for trusted local applications, not a remote authorization boundary. A binding contains `appId`, registered `serverId` UUID, user-approved `remoteRoot`, Unix-seconds `createdAt`, and `schemaVersion: 1`. It has no SSH credentials. Rust and the Node adapter store bindings at `~/.opx/config/application-storage.json`; Tauri applications must implement narrow native binding commands and must not expose generic subprocess access. Rust and Node serialize updates through the same exclusive `~/.opx/config/application-storage.mutex` directory and merge bindings after re-reading the file. If a process is killed while holding the lock, updates fail closed with `APP_STORAGE_LOCK_FAILED`; after verifying no OPX application remains active, a user may manually remove the stale empty lock directory. Reopening does not create a second binding or remote directory. A removed server is reported as `SERVER_NOT_FOUND`; data is never redirected.
+The v1 binding remains local convenience metadata for the cooperative-server threat model, not an authorization grant. It contains `appId`, registered `serverId` UUID, the user-approved `remoteRoot`, Unix-seconds `createdAt`, and `schemaVersion: 1`; it contains no SSH credentials. Rust and Node store bindings at `~/.opx/config/application-storage.json`. Tauri applications require narrow native binding commands and must never expose generic subprocess access. Reopening a binding does not create a remote directory or redirect data after a server is removed.
 
-The user/application must select both a registered server and a remote base path. Do not guess a home directory or create directories at `/`. The SDK requires explicit approval for a new binding and refuses changed roots/servers rather than silently migrating. Binding creation does not create the remote root. After review, create app-owned folders explicitly:
+The user/application explicitly selects a registered server and remote root. Do not guess a home directory or select `/` implicitly. Creating a binding does not create the remote root. After approval, create app-owned folders deliberately:
 
 ```rust
 let storage = opx.storage().open("com.opx.business", selected_server_id, Some(approved_root)).await?;
-storage.mkdir("Documents").await?;
-storage.mkdir("Data").await?;
-storage.mkdir("Attachments").await?;
-storage.mkdir("Backups").await?;
+storage.mkdir_scoped("Documents").await?;
+storage.mkdir_scoped("Data").await?;
+storage.mkdir_scoped("Attachments").await?;
+storage.mkdir_scoped("Backups").await?;
 ```
 
-When the user next opens the app, pass `None` for the approved root to reopen the binding.
+Reopen with the same app/server and `None` for the approved root.
 
-## Paths and operations
+## v0.1-compatible and v0.2 scoped methods
 
-Paths are POSIX paths relative to the bound root. Absolute paths, `..`, embedded NUL, empty components, dot components and backslash ambiguity are rejected. Unicode and spaces are retained. This reduces accidental path mistakes but does not sandbox the registered SSH account: a local application able to run OPX Connect directly can still access files allowed to that account. The underlying SFTP API (not remote shell) performs all operations.
+The original `list`, `mkdir`, `upload`, `download`, `read_json` and create-only JSON methods remain for v0.1 source compatibility. They use SDK-side relative-path composition and should not be treated as a server-enforced boundary.
 
-`list`, `mkdir`, `upload`, and `download` accept only relative paths. `read_json<T>` uses the existing CLI UTF-8 text reader, bounded at 1 MiB, then parses JSON. `create_json`/Node `writeJson` serializes at most 1 MiB and uses the default exclusive-create upload, so it will not truncate an existing destination. `replace_json`/`replaceJson` explicitly returns `APP_STORAGE_SAFE_REPLACE_UNAVAILABLE`; the manual upload overwrite command is direct SFTP truncate and non-atomic, and is not used for records. A caller requiring updates should wait for a verified staged replacement API or use versioned new record names and an application-level explicit recovery process.
+For v0.2, prefer the scoped methods: Rust `list_scoped`, `mkdir_scoped`, `upload_verified`, `download_verified`, `read_json_scoped`, `create_json_verified`, and `delete`; TypeScript `listScoped`, `mkdirScoped`, `uploadVerified`, `downloadVerified`, `readJsonScoped`, `writeJsonVerified`, and `delete`. The engine—not only the SDK—validates each relative path, canonicalizes the approved root, checks path containment, and rejects observed symlink components. It fails closed if SFTP metadata is insufficient to verify a component. Existing v0.1 engines do not advertise these capabilities and v0.2 returns `OPX_UNSUPPORTED_CAPABILITY` instead of silently degrading to an unscoped operation.
 
-The SDK does not create databases, offer transactional multi-device replication, or recommend synchronizing actively used SQLite files. Ordinary documents and attachments can be associated with an existing folder-sync profile, but creating a profile is disabled/uninitialized; users must inspect and approve the exact plan. Sync does not bypass its own manager lifecycle or conflict/deletion protections.
+Relative paths are strict POSIX components: absolute paths, drive-prefixed paths, `..`, `.`, empty components, embedded NUL and backslashes are rejected (`.` alone selects the bound root for listing only). Unicode and spaces are retained. `delete` removes a single file or an empty directory; non-empty directories are rejected and recursive deletion is never used. Verified transfers report streamed SHA-256, stage operation-owned data, support progress and cooperative cancellation, and refuse existing destinations. They do not provide byte-offset resume or replacement of mutable JSON records. `replace_json`/`replaceJson` remains unavailable and makes no remote change.
+
+## Security limits
+
+These checks reduce path mistakes; they are not a sandbox, remote authorization boundary, or per-application permission system. The caller and server are treated as cooperative. An application able to invoke OPX Connect directly can access any path allowed by the registered SSH account. Canonical/root checks and symlink rejection use remote filesystem snapshots: malicious symlink changes and concurrent remote filesystem races are **not prevented**. Abrupt process or network failure may prevent remote staging cleanup; automatic stale-stage sweeping is deliberately avoided because ownership cannot safely be inferred.
+
+The SDK does not create databases, provide multi-device transactions, or recommend syncing actively used SQLite files. It does not add a daemon requirement, server-side component, second SSH implementation or consuming-app integration. Secure Storage mode is only a possible future **optional** roadmap item and is not part of this implementation.

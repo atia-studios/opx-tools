@@ -1,29 +1,41 @@
-# OPX Connect SDK API reference (v0.1.0)
+# OPX Connect SDK API reference (v0.2.0)
 
-## Compatibility
+## Compatibility and capability negotiation
 
-The SDK and TypeScript package are version `0.1.0`; this is separate from OPX Connect's executable version. They validate the JSON envelope's `schema_version: 1` and validate the installed capabilities document. File access is CLI API v1 (`file_access.api_version == 1`); synchronization is CLI API v1 (`synchronization.api_version == 1`). Capabilities report compiled feature availability, not platform certification. Feature absence is not advertised as available. No exact executable-version equality is required.
+The Rust crate and TypeScript package are `0.2.0`; this does not change the OPX Connect executable version. The CLI envelope, file API and synchronization API remain schema/API v1. The engine additively advertises `transfer_api_version: 2`, `storage_scope_version: 1`, `transfer_progress: true`, and the operations `verified_upload`, `verified_download`, and `storage_scoped_delete`. Existing v0.1 SDK calls and engine operations remain available. v0.2-only SDK calls check these capabilities and return `OPX_UNSUPPORTED_CAPABILITY` when the installed engine is too old. No exact executable-version equality is required.
 
 ## Rust (`opx-connect-sdk`)
 
-- `OpxConnect::discover().await` searches `~/.opx/bin/opx-connect`, documented macOS `/opt/homebrew/bin` and `/usr/local/bin` locations, then safe PATH candidates. `OpxConnect::from_path(path).await` validates an explicitly selected path.
-- `system().info()`, `version()`, `capabilities()` and `manager_status()` return version/capability data. A stopped manager is represented as unavailable/stopped; other failures remain typed errors.
-- `servers().await` returns stable UUIDs and names. `server(uuid)` scopes `connection()` and `files()` operations. `info()` returns the actual CLI information JSON as `serde_json::Value`.
-- `connection.status` returns manager lifecycle snapshots; `connect`/`disconnect`/`reconnect` return the corresponding command's observed state using JSON mode. `test_fresh_authentication` (TypeScript `testFreshAuthentication`) explicitly runs the registered profile's `test --fresh --json` and therefore attempts independent fresh authentication. File results report `connection_mode: "direct"`; this is direct SFTP availability, not proof that a managed persistent session is active.
-- Files expose `list`, `stat`, `read_text`, `upload`, `upload_overwrite`, `download`, `download_overwrite`, and `mkdir`. `read_text` returns CLI JSON and preserves the 1 MiB limit. Downloads to a path stream via the CLI's SFTP implementation without putting binary payloads in SDK memory. Raw stdout streaming is not exposed by this initial SDK.
-- `sync().list/create/plan/approve/status/run/pause/resume/remove` maps to the real `sync` CLI. `create` does not initialize. `approve` takes a `SyncApproval` made from a user-reviewed `SyncPlan`; the CLI independently recomputes/checks its saved plan before initialization. `remove` uses the CLI's explicit confirmation flag.
-- `storage().open(app_id, server_uuid, Some(approved_remote_root))` creates a local binding only after a registered UUID and explicit root are supplied. Reopen with the same app/server and `None`; mismatched server/root fails. `AppStorage` paths are relative. `read_json` and `create_json` are bounded to 1 MiB; `create_json` uses exclusive upload. `replace_json` returns `APP_STORAGE_SAFE_REPLACE_UNAVAILABLE` and makes no remote change.
+- `OpxConnect::discover().await` searches documented install locations and safe PATH candidates; `from_path` validates an explicit executable.
+- `system().info()`, `version()`, `capabilities()` and `manager_status()` expose versioned information. A stopped manager is reported as stopped/unavailable.
+- `servers().await` returns registered UUIDs; `server(uuid)` scopes connection and file APIs. Connection state is reported by the real CLI.
+- v0.1-compatible file methods remain: `list`, `stat`, `read_text`, `upload`, `upload_overwrite`, `download`, `download_overwrite`, and `mkdir`. These retain legacy transfer semantics; manual overwrite remains non-atomic.
+- v0.2 adds `upload_verified(local, remote, TransferOptions)` and `download_verified(remote, local, TransferOptions)`. Results include transferred byte count, SHA-256 and `verified`. Progress callbacks receive byte counts; clone `TransferOptions` and call `cancel()` to request cooperative cancellation. Existing destinations are rejected; verified methods do not offer overwrite or byte-offset resume.
+- `sync().list/create/plan/approve/status/run/pause/resume/remove` maps to the existing CLI. Approval still requires a reviewed plan token.
+- `storage().open(app_id, server_uuid, Some(approved_root))` creates or reopens a local v1 binding. Existing storage methods remain for v0.1 source compatibility. New methods are `list_scoped`, `mkdir_scoped`, `upload_verified`, `download_verified`, `read_json_scoped`, `create_json_verified`, and `delete`. `delete` removes one file or one empty directory only.
 
 ## TypeScript (`@opx/connect`)
 
-- `OPXConnect.create({ executablePath? })` selects the Node adapter and validates the executable; `OPXConnect.fromTransport(transport)` accepts a custom/native transport.
-- `system.info/version/capabilities/managerStatus`, `servers.list/get`, `server(id).connection.*`, `server(id).files.*`, `sync.*` and `storage.open` mirror the operations listed above.
-- `OpxTransport.request<T>(operation)` accepts only the `OpxOperation` discriminated union. `NodeOpxTransport` uses argument arrays, a 24 MiB captured-output bound, timeouts and `execFile`; it handles bounded JSON record creation using a private temporary file and the CLI's exclusive upload default.
-- `TauriOpxTransport` maps an allowlisted subset to named native commands. The Tauri application owns and registers those commands; a WebView is not granted subprocess access. Unsupported adapter operations return `OPX_UNSUPPORTED_OPERATION`.
-- `storage.open` persists camelCase v1 bindings in `~/.opx/config/application-storage.json` for Node. A Tauri transport needs narrow app-native binding read/write commands. Node `writeJson` creates only; `replaceJson` refuses unsafe replacement. The current Tauri mapping does not implement JSON creation.
+- `OPXConnect.create({ executablePath? })` selects the Node adapter; `fromTransport` accepts a custom/native adapter.
+- System, server, connection, synchronization and legacy file APIs remain available.
+- `server(id).files.uploadVerified(localPath, remotePath, { signal, onProgress })` and `downloadVerified(remotePath, localPath, options)` return a verified `TransferResult`. Cancellation uses `AbortSignal` and is cooperative.
+- `storage.open(...)` retains the v1 binding format. The corresponding scoped methods are `listScoped`, `mkdirScoped`, `uploadVerified`, `downloadVerified`, `readJsonScoped`, `writeJsonVerified`, and `delete`.
+- `OpxTransport` continues to accept a discriminated operation union. Node uses argument-array process execution, bounded stdout and streaming progress-event parsing. `TauriOpxTransport` deliberately rejects v2 transfers and scoped operations until a consuming native backend registers corresponding narrow commands; this repository makes no consuming-app changes.
 
-## Actual CLI commands used
+## Transfer behavior
 
-`--version`, `capabilities --json`, `list --json`, `info UUID --json`, `daemon status --json`, plain `connect|disconnect|reconnect UUID`, `files list|stat|read|upload|download|mkdir ... --json`, and `sync list|add|plan|initialize|status|run|pause|resume|remove ... --json`. JSON command calls validate both the command name and schema version. `files delete` and `rename` are intentionally not exposed in the SDK.
+Verified upload reads a regular local file without following a local symlink, writes to a unique operation-owned remote staging path, streams SHA-256 while transferring, fsyncs and rereads/verifies the staged remote bytes, checks that the destination is absent, and finalizes by SFTP rename. Errors/cancellation attempt to remove the operation's staging item. The server must support the required SFTP fsync extension; otherwise the operation fails closed.
 
-The CLI's `files read --json` is UTF-8 only and 1 MiB bounded. `files upload --overwrite` is non-atomic remote truncate/replacement; it is explicit and unsafe for mutable important JSON records. The SDK will not use it to implement JSON updates. Safe staged replacement is not currently available through the manual CLI. See [the underlying file API contract](../opx-connect/file-access-interface.md) and [sync contract](../opx-connect/synchronization.md).
+Verified download streams to an operation-owned local temporary file in the destination directory, checks size and SHA-256, syncs the staged file, and finalizes without clobbering an existing local path. Cancellation discards local staging. Progress events are emitted on the CLI diagnostic stream and consumed by SDK adapters; binary content is never captured as JSON.
+
+Cancellation is cooperative and checked between transfer chunks. It is not byte-offset resume. Abrupt process termination or a network/server failure can prevent remote staging cleanup; stale staging names are operation-specific and are not automatically swept because ownership cannot safely be inferred.
+
+## Storage-scoped behavior and threat model
+
+Scoped methods accept only unambiguous relative POSIX paths (`.` is the root). Absolute paths, traversal, dot/empty components, NUL, backslashes and drive-prefixed paths are rejected. The engine resolves the approved root canonically, checks the path remains under that root, rejects observed symlink components and fails closed when SFTP metadata is insufficient to distinguish symlinks. Deletion is non-recursive and rejects a non-empty directory.
+
+This is a cooperative-server threat model: the caller and server are not assumed malicious, and the SDK is not a remote authorization boundary. Symlink checks and canonical/root checks are best-effort snapshots. Malicious symlink changes and concurrent remote filesystem races are **not prevented**. A local process with access to the OPX Connect CLI can use the registered account's normal permissions outside an SDK binding. Do not describe storage bindings as isolation or authorization.
+
+## CLI mapping and non-goals
+
+The APIs use `capabilities --json`, existing JSON-mode commands, and `files upload|download|list|read|mkdir|delete ... --storage-root ...` for scoped operations. The CLI file API stays v1; additive transfer and storage-scope capability fields gate new behavior. `files rename` is not exposed by this SDK. There is no daemon requirement, mandatory server component, second SSH engine, external backend, consuming-app integration, byte-offset resume, multi-device transaction layer, or Secure Storage mode. Secure Storage is only a possible future optional roadmap item. See [application storage](application-storage.md), [security](security.md), [errors](errors.md), [file API contract](../opx-connect/file-access-interface.md) and [sync contract](../opx-connect/synchronization.md).

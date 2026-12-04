@@ -167,7 +167,7 @@ OPX_CONNECT_BIN="$PWD/target/release/opx-connect" bash tools/opx-connect/tests/l
 
 The script verifies the fixture host identity independently, creates a unique temporary home/key and UUID-scoped local/remote roots, and removes only those test resources. It exercises initial differing-file conflicts, bidirectional nested text and 10 MiB binary transfers, local-to-remote and remote-to-local profiles, simultaneous-change conflict preservation, deletion preservation, interrupted remote replacement, bounded manager shutdown during a staged replacement, profile persistence, and automatic synchronization after foreground CLI exit. It starts the fixture through its existing scoped Compose project and never accesses personal server data or SSH identities.
 
-## OPX SDK v0.1 integration acceptance
+## OPX Connect SDK v0.2 integration acceptance
 
 After building the release executable and TypeScript package, run the focused SDK check:
 
@@ -178,4 +178,4 @@ npm --prefix sdk/typescript run build
 OPX_CONNECT_BIN="$PWD/target/release/opx-connect" bash tools/opx-connect/tests/linux-ssh/sdk-acceptance.sh
 ```
 
-This script independently verifies the Docker-pinned fixture host key, creates and later removes a temporary OPX home and SSH identity, and tests the Rust and Node SDKs against the actual release executable. It checks version/capabilities, UUID server discovery, manager status, remote listing, file transfer round-trips, structured failures, application-storage reopen and JSON create-only behavior, relative-path validation, concurrent Node binding additions, the narrow Tauri transport mapping, and a disabled synchronization profile through plan approval, status, pause/resume and confirmed removal. It does not use the fixture password, start background synchronization, or access personal registry/key data; it cleans its test key and unique remote root on exit.
+This script independently verifies the Docker-pinned fixture host key, creates and later removes a temporary OPX home and SSH identity, and tests independent Rust and Node consumers against the actual release executable. It covers v1 compatibility; v2 transfer capabilities, progress, SHA-256 results, cooperative cancellation and operation-staging cleanup; storage-root-scoped list/mkdir/read/transfers/deletion; non-recursive empty-directory deletion; strict relative-path rejection; and symlink rejection, plus the existing UUID discovery, binding, Tauri and disabled-sync checks. It does not use the fixture password, start background synchronization, or access personal registry/key data; it cleans its test key and unique remote root on exit. The script starts the disposable Compose fixture only when explicitly run.

@@ -5,6 +5,7 @@ use crate::{
 };
 use clap::Subcommand;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
@@ -36,6 +37,8 @@ pub enum FileAction {
         #[arg(allow_hyphen_values = true)]
         remote_path: String,
         #[arg(long)]
+        storage_root: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Retrieve SFTP metadata for a remote path.
@@ -44,6 +47,8 @@ pub enum FileAction {
         #[arg(allow_hyphen_values = true)]
         remote_path: String,
         #[arg(long)]
+        storage_root: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Stream a remote file to stdout, or return bounded UTF-8 JSON with --json.
@@ -51,6 +56,8 @@ pub enum FileAction {
         server_id: String,
         #[arg(allow_hyphen_values = true)]
         remote_path: String,
+        #[arg(long)]
+        storage_root: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -64,6 +71,14 @@ pub enum FileAction {
         #[arg(long)]
         overwrite: bool,
         #[arg(long)]
+        staged: bool,
+        #[arg(long)]
+        progress: bool,
+        #[arg(long)]
+        cancel_file: Option<PathBuf>,
+        #[arg(long)]
+        storage_root: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Download a remote file. Existing local paths are rejected unless --overwrite is set.
@@ -76,6 +91,14 @@ pub enum FileAction {
         #[arg(long)]
         overwrite: bool,
         #[arg(long)]
+        staged: bool,
+        #[arg(long)]
+        progress: bool,
+        #[arg(long)]
+        cancel_file: Option<PathBuf>,
+        #[arg(long)]
+        storage_root: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Create one remote directory.
@@ -84,6 +107,8 @@ pub enum FileAction {
         #[arg(allow_hyphen_values = true)]
         remote_path: String,
         #[arg(long)]
+        storage_root: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Delete a remote file or an empty directory (never recursive).
@@ -91,6 +116,8 @@ pub enum FileAction {
         server_id: String,
         #[arg(allow_hyphen_values = true)]
         remote_path: String,
+        #[arg(long)]
+        storage_root: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -136,6 +163,179 @@ fn remote_path(path: &str) -> Result<Vec<u8>> {
         return Err(invalid_remote_path());
     }
     Ok(path.as_bytes().to_vec())
+}
+
+fn storage_path_error(code: &'static str, message: &'static str) -> Error {
+    err(code, message, 33)
+}
+
+fn has_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn valid_scoped_root(root: &str) -> bool {
+    if root.is_empty()
+        || has_drive_prefix(root)
+        || root.as_bytes().contains(&0)
+        || root.contains('\\')
+    {
+        return false;
+    }
+    if root == "." || root == "/" {
+        return true;
+    }
+    let components = root.strip_prefix('/').unwrap_or(root);
+    !root.ends_with('/')
+        && components
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn valid_scoped_relative(relative: &str) -> bool {
+    !relative.is_empty()
+        && !has_drive_prefix(relative)
+        && !relative.starts_with('/')
+        && !relative.contains('\\')
+        && !relative.as_bytes().contains(&0)
+        && (relative == "."
+            || !relative
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == ".."))
+}
+
+fn append_remote(parent: &[u8], component: &str) -> Vec<u8> {
+    let mut path = parent.to_vec();
+    if !path.ends_with(b"/") {
+        path.push(b'/');
+    }
+    path.extend_from_slice(component.as_bytes());
+    path
+}
+
+fn scoped_remote_path(
+    session: &mut SftpSession,
+    root: &str,
+    relative: &str,
+    allow_missing_final: bool,
+) -> Result<Vec<u8>> {
+    if !valid_scoped_root(root) {
+        return Err(storage_path_error(
+            "APP_STORAGE_ROOT_INVALID",
+            "The approved storage root is invalid.",
+        ));
+    }
+    if !valid_scoped_relative(relative) {
+        return Err(storage_path_error(
+            "APP_STORAGE_PATH_INVALID",
+            "Storage paths must be strict relative POSIX paths without traversal.",
+        ));
+    }
+
+    let root_start = if root.starts_with('/') {
+        b"/".to_vec()
+    } else {
+        session.realpath(b".")?
+    };
+    let root_parts = root.trim_start_matches('/');
+    let mut candidate = root_start;
+    if root_parts != "." && !root_parts.is_empty() {
+        let parts: Vec<&str> = root_parts.split('/').collect();
+        for part in parts.iter() {
+            candidate = append_remote(&candidate, part);
+            let attrs = session.stat(&candidate, false).map_err(|_| {
+                storage_path_error(
+                    "APP_STORAGE_ROOT_INVALID",
+                    "The approved storage root does not exist or cannot be inspected.",
+                )
+            })?;
+            let mode = attrs.mode.ok_or_else(|| storage_path_error("APP_STORAGE_TYPE_UNSUPPORTED", "The SFTP server did not provide enough metadata to reject symbolic links safely."))?;
+            if mode & 0o170000 == 0o120000 {
+                return Err(storage_path_error(
+                    "APP_STORAGE_SYMLINK_REJECTED",
+                    "Storage operations do not follow remote symbolic links.",
+                ));
+            }
+            if mode & 0o170000 != 0o040000 {
+                return Err(storage_path_error(
+                    "APP_STORAGE_ROOT_INVALID",
+                    "A storage-root component is not a directory.",
+                ));
+            }
+        }
+    }
+    let root_bytes = remote_path(root)?;
+    let root_attrs = session.stat(&root_bytes, false).map_err(|_| {
+        storage_path_error(
+            "APP_STORAGE_ROOT_INVALID",
+            "The approved storage root does not exist or cannot be inspected.",
+        )
+    })?;
+    if root_attrs
+        .mode
+        .is_none_or(|mode| mode & 0o170000 != 0o040000)
+    {
+        return Err(storage_path_error(
+            "APP_STORAGE_ROOT_INVALID",
+            "The approved storage root is not a verifiable directory.",
+        ));
+    }
+    let canonical_root = session.realpath(&root_bytes)?;
+    if canonical_root != candidate {
+        return Err(storage_path_error(
+            "APP_STORAGE_ROOT_INVALID",
+            "The approved storage root did not resolve canonically.",
+        ));
+    }
+    if relative == "." {
+        return Ok(canonical_root);
+    }
+
+    let components: Vec<&str> = relative.split('/').collect();
+    let mut target = canonical_root.clone();
+    let mut target_missing = false;
+    for (index, part) in components.iter().enumerate() {
+        target = append_remote(&target, part);
+        match session.stat(&target, false) {
+            Ok(attrs) => {
+                let mode = attrs.mode.ok_or_else(|| storage_path_error("APP_STORAGE_TYPE_UNSUPPORTED", "The SFTP server did not provide enough metadata to reject symbolic links safely."))?;
+                if mode & 0o170000 == 0o120000 {
+                    return Err(storage_path_error(
+                        "APP_STORAGE_SYMLINK_REJECTED",
+                        "Storage operations do not follow remote symbolic links.",
+                    ));
+                }
+                if index + 1 < components.len() && mode & 0o170000 != 0o040000 {
+                    return Err(storage_path_error(
+                        "APP_STORAGE_PATH_INVALID",
+                        "A storage path parent is not a directory.",
+                    ));
+                }
+            }
+            Err(error)
+                if allow_missing_final
+                    && index + 1 == components.len()
+                    && error.1 == "REMOTE_FILE_NOT_FOUND" =>
+            {
+                target_missing = true
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !target_missing {
+        let canonical_target = session.realpath(&target)?;
+        let mut prefix = canonical_root.clone();
+        if !prefix.ends_with(b"/") {
+            prefix.push(b'/');
+        }
+        if canonical_target != canonical_root && !canonical_target.starts_with(&prefix) {
+            return Err(storage_path_error(
+                "APP_STORAGE_PATH_OUTSIDE_ROOT",
+                "The resolved storage path is outside the approved root.",
+            ));
+        }
+    }
+    Ok(target)
 }
 
 fn sftp_error(code: u32) -> Error {
@@ -1037,16 +1237,175 @@ fn duration_ms(start: Instant) -> u128 {
     start.elapsed().as_millis()
 }
 
+fn check_cancel_file(path: Option<&Path>) -> Result<bool> {
+    let Some(path) = path else {
+        return Ok(false);
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(err(
+            "TRANSFER_CANCEL_CONTROL_INVALID",
+            "The transfer cancellation marker is not a regular file.",
+            38,
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(err(
+            "TRANSFER_CANCEL_CONTROL_INVALID",
+            "The transfer cancellation marker could not be inspected.",
+            38,
+        )),
+    }
+}
+
+fn report_progress(enabled: bool, transferred: u64, total: Option<u64>) {
+    if enabled {
+        eprintln!(
+            "OPX_PROGRESS {}",
+            json!({"bytes_transferred":transferred,"total_bytes":total})
+        );
+    }
+}
+
+fn upload_staged(
+    session: &mut SftpSession,
+    source: &mut fs::File,
+    destination: &[u8],
+    progress: bool,
+    cancel_file: Option<&Path>,
+    total: Option<u64>,
+) -> Result<(u64, String)> {
+    let stage = append_remote(
+        remote_parent(std::str::from_utf8(destination).map_err(|_| invalid_remote_path())?)
+            .as_bytes(),
+        &format!(".opx-transfer-{}.part", uuid::Uuid::new_v4()),
+    );
+    let stage_handle = session.open(&stage, 2 | 8 | 32)?;
+    let transfer: Result<(u64, String)> = (|| {
+        let mut count = 0u64;
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; IO_CHUNK];
+        if check_cancel_file(cancel_file)? {
+            return Err(err(
+                "TRANSFER_CANCELLED",
+                "The transfer was cancelled; operation-owned staging will be removed.",
+                38,
+            ));
+        }
+        loop {
+            if check_cancel_file(cancel_file)? {
+                return Err(err(
+                    "TRANSFER_CANCELLED",
+                    "The transfer was cancelled; operation-owned staging will be removed.",
+                    38,
+                ));
+            }
+            let size = source.read(&mut buffer).map_err(|_| {
+                err(
+                    "LOCAL_FILE_IO",
+                    "Reading the local upload source failed.",
+                    30,
+                )
+            })?;
+            if size == 0 {
+                break;
+            }
+            session.write_chunk(&stage_handle, count, &buffer[..size])?;
+            digest.update(&buffer[..size]);
+            count = count.checked_add(size as u64).ok_or_else(|| {
+                err(
+                    "TRANSFER_INCOMPLETE",
+                    "The transferred byte count overflowed.",
+                    38,
+                )
+            })?;
+            report_progress(progress, count, total);
+        }
+        if total.is_some_and(|expected_size| expected_size != count) {
+            return Err(err(
+                "LOCAL_FILE_CHANGED",
+                "The local upload source changed while it was being transferred.",
+                38,
+            ));
+        }
+        session.fsync(&stage_handle)?;
+        session.close_handle(&stage_handle)?;
+        let expected = format!("{:x}", digest.finalize());
+        let verify_handle = session.open(&stage, 1)?;
+        let verified = (|| {
+            let mut offset = 0u64;
+            let mut digest = Sha256::new();
+            while let Some(chunk) = session.read_chunk(&verify_handle, offset, IO_CHUNK as u32)? {
+                if chunk.is_empty() {
+                    return Err(err(
+                        "SFTP_PROTOCOL_ERROR",
+                        "The SFTP server returned an empty data packet before EOF.",
+                        35,
+                    ));
+                }
+                if check_cancel_file(cancel_file)? {
+                    return Err(err(
+                        "TRANSFER_CANCELLED",
+                        "The transfer was cancelled; operation-owned staging will be removed.",
+                        38,
+                    ));
+                }
+                digest.update(&chunk);
+                offset = offset.checked_add(chunk.len() as u64).ok_or_else(|| {
+                    err(
+                        "TRANSFER_INCOMPLETE",
+                        "The verified byte count overflowed.",
+                        38,
+                    )
+                })?;
+            }
+            if offset != count || format!("{:x}", digest.finalize()) != expected {
+                return Err(err(
+                    "TRANSFER_VERIFICATION_FAILED",
+                    "The staged remote upload did not match its source SHA-256 digest.",
+                    38,
+                ));
+            }
+            Ok(())
+        })();
+        let close_result = session.close_handle(&verify_handle);
+        verified?;
+        close_result?;
+        match session.stat(destination, false) {
+            Ok(_) => {
+                return Err(err(
+                    "REMOTE_FILE_ALREADY_EXISTS",
+                    "The remote destination already exists; verified staged transfers never overwrite it.",
+                    31,
+                ));
+            }
+            Err(error) if error.1 == "REMOTE_FILE_NOT_FOUND" => {}
+            Err(error) => return Err(error),
+        }
+        session.rename(&stage, destination)?;
+        Ok((count, expected))
+    })();
+    if transfer.is_err() {
+        let _ = session.close_handle(&stage_handle);
+        let _ = session.remove(&stage, false);
+    }
+    transfer
+}
+
 pub fn run(root: &Path, action: FileAction) -> Result<Value> {
     match action {
         FileAction::List {
             server_id,
             remote_path: path,
+            storage_root,
             ..
         } => {
             let started = Instant::now();
             let (profile, mut session) = open_session(root, &server_id)?;
-            let path_bytes = remote_path(&path)?;
+            let path_bytes = if let Some(storage_root) = storage_root.as_deref() {
+                scoped_remote_path(&mut session, storage_root, &path, false)?
+            } else {
+                remote_path(&path)?
+            };
             let (resolved, entries) = session.list(&path_bytes)?;
             let resolved = String::from_utf8(resolved).map_err(|_| invalid_remote_path())?;
             let entries: Vec<_> = entries
@@ -1066,10 +1425,15 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
         FileAction::Stat {
             server_id,
             remote_path: path,
+            storage_root,
             ..
         } => {
             let (profile, mut session) = open_session(root, &server_id)?;
-            let path = remote_path(&path)?;
+            let path = if let Some(storage_root) = storage_root.as_deref() {
+                scoped_remote_path(&mut session, storage_root, &path, false)?
+            } else {
+                remote_path(&path)?
+            };
             let attrs = session.stat(&path, false)?;
             let mut result = metadata(&attrs);
             result["server_id"] = json!(profile.id);
@@ -1080,10 +1444,15 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
         FileAction::Read {
             server_id,
             remote_path: path,
+            storage_root,
             json: json_mode,
         } => {
             let (_, mut session) = open_session(root, &server_id)?;
-            let path = remote_path(&path)?;
+            let path = if let Some(storage_root) = storage_root.as_deref() {
+                scoped_remote_path(&mut session, storage_root, &path, false)?
+            } else {
+                remote_path(&path)?
+            };
             let handle = session.open(&path, 1)?;
             let outcome = if json_mode {
                 let mut bytes = Vec::new();
@@ -1180,6 +1549,10 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
             local_path,
             remote_path: remote,
             overwrite,
+            staged,
+            progress,
+            cancel_file,
+            storage_root,
             ..
         } => {
             let started = Instant::now();
@@ -1200,61 +1573,103 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
                     30,
                 ));
             }
+            if staged && overwrite {
+                return Err(err(
+                    "TRANSFER_OVERWRITE_UNSUPPORTED",
+                    "Verified staged transfers do not overwrite existing destinations; no remote file was changed.",
+                    36,
+                ));
+            }
             let (profile, mut session) = open_session(root, &server_id)?;
-            let remote_bytes = remote_path(&remote)?;
-            let flags = 2 | 8 | if overwrite { 16 } else { 32 };
-            let handle = match session.open(&remote_bytes, flags) {
-                Ok(handle) => handle,
-                Err(error) if !overwrite && error.1 == "SFTP_PROTOCOL_ERROR" => {
-                    if session.stat(&remote_bytes, false).is_ok() {
-                        return Err(err(
-                            "REMOTE_FILE_ALREADY_EXISTS",
-                            "The remote destination already exists; use --overwrite to replace it.",
-                            31,
-                        ));
-                    }
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
+            let remote_bytes = if let Some(storage_root) = storage_root.as_deref() {
+                scoped_remote_path(&mut session, storage_root, &remote, true)?
+            } else {
+                remote_path(&remote)?
             };
-            let result: Result<u64> = (|| {
-                let mut count = 0u64;
-                let mut buffer = vec![0; IO_CHUNK];
-                loop {
-                    let n = source.read(&mut buffer).map_err(|_| err("LOCAL_FILE_IO", "Reading the local upload source failed; the remote file may be partial.", 30))?;
-                    if n == 0 {
-                        break;
+            let (bytes, digest) = if staged {
+                let (bytes, digest) = upload_staged(
+                    &mut session,
+                    &mut source,
+                    &remote_bytes,
+                    progress,
+                    cancel_file.as_deref(),
+                    Some(meta.len()),
+                )?;
+                (bytes, Some(digest))
+            } else {
+                let flags = 2 | 8 | if overwrite { 16 } else { 32 };
+                let handle = match session.open(&remote_bytes, flags) {
+                    Ok(handle) => handle,
+                    Err(error) if !overwrite && error.1 == "SFTP_PROTOCOL_ERROR" => {
+                        if session.stat(&remote_bytes, false).is_ok() {
+                            return Err(err(
+                                "REMOTE_FILE_ALREADY_EXISTS",
+                                "The remote destination already exists; use --overwrite to replace it.",
+                                31,
+                            ));
+                        }
+                        return Err(error);
                     }
-                    session.write_chunk(&handle, count, &buffer[..n])?;
-                    count = count.checked_add(n as u64).ok_or_else(|| {
-                        err(
-                            "TRANSFER_INCOMPLETE",
-                            "The transferred byte count overflowed.",
-                            38,
-                        )
-                    })?;
-                }
-                Ok(count)
-            })();
-            let close_result = session.close_handle(&handle);
-            let bytes = result?;
-            close_result?;
-            Ok(
-                json!({"server_id":profile.id,"local_path":local_path_display,"remote_path":remote,"bytes_transferred":bytes,"connection_mode":"direct","duration_ms":duration_ms(started)}),
-            )
+                    Err(error) => return Err(error),
+                };
+                let result: Result<u64> = (|| {
+                    let mut count = 0u64;
+                    let mut buffer = vec![0; IO_CHUNK];
+                    loop {
+                        let n = source.read(&mut buffer).map_err(|_| err("LOCAL_FILE_IO", "Reading the local upload source failed; the remote file may be partial.", 30))?;
+                        if n == 0 {
+                            break;
+                        }
+                        session.write_chunk(&handle, count, &buffer[..n])?;
+                        count = count.checked_add(n as u64).ok_or_else(|| {
+                            err(
+                                "TRANSFER_INCOMPLETE",
+                                "The transferred byte count overflowed.",
+                                38,
+                            )
+                        })?;
+                    }
+                    Ok(count)
+                })();
+                let close_result = session.close_handle(&handle);
+                let bytes = result?;
+                close_result?;
+                (bytes, None)
+            };
+            let mut result = json!({"server_id":profile.id,"local_path":local_path_display,"remote_path":remote,"bytes_transferred":bytes,"connection_mode":"direct","duration_ms":duration_ms(started)});
+            if let Some(digest) = digest {
+                result["sha256"] = json!(digest);
+                result["verified"] = json!(true);
+            }
+            Ok(result)
         }
         FileAction::Download {
             server_id,
             remote_path: remote,
             local_path,
             overwrite,
+            staged,
+            progress,
+            cancel_file,
+            storage_root,
             ..
         } => {
             let started = Instant::now();
             let local_path_display = local_path_text(&local_path)?;
+            if staged && overwrite {
+                return Err(err(
+                    "TRANSFER_OVERWRITE_UNSUPPORTED",
+                    "Verified staged transfers do not overwrite existing destinations; no local file was changed.",
+                    36,
+                ));
+            }
             validate_local_destination(&local_path, overwrite)?;
             let (profile, mut session) = open_session(root, &server_id)?;
-            let remote_bytes = remote_path(&remote)?;
+            let remote_bytes = if let Some(storage_root) = storage_root.as_deref() {
+                scoped_remote_path(&mut session, storage_root, &remote, false)?
+            } else {
+                remote_path(&remote)?
+            };
             let before = session.stat(&remote_bytes, false)?;
             if before.mode.is_some_and(|mode| mode & 0o170000 == 0o040000) {
                 return Err(err(
@@ -1272,12 +1687,27 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
             let mut output = temp.reopen().map_err(local_error)?;
             let result = (|| {
                 let mut count = 0u64;
+                let mut digest = Sha256::new();
+                if check_cancel_file(cancel_file.as_deref())? {
+                    return Err(err(
+                        "TRANSFER_CANCELLED",
+                        "The transfer was cancelled; local operation-owned staging will be discarded.",
+                        38,
+                    ));
+                }
                 while let Some(chunk) = session.read_chunk(&handle, count, IO_CHUNK as u32)? {
                     if chunk.is_empty() {
                         return Err(err(
                             "SFTP_PROTOCOL_ERROR",
                             "The SFTP server returned an empty data packet before EOF.",
                             35,
+                        ));
+                    }
+                    if check_cancel_file(cancel_file.as_deref())? {
+                        return Err(err(
+                            "TRANSFER_CANCELLED",
+                            "The transfer was cancelled; local operation-owned staging will be discarded.",
+                            38,
                         ));
                     }
                     output.write_all(&chunk).map_err(|_| {
@@ -1287,6 +1717,7 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
                             30,
                         )
                     })?;
+                    digest.update(&chunk);
                     count = count.checked_add(chunk.len() as u64).ok_or_else(|| {
                         err(
                             "TRANSFER_INCOMPLETE",
@@ -1294,6 +1725,7 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
                             38,
                         )
                     })?;
+                    report_progress(progress, count, before.size);
                 }
                 if before.size.is_some_and(|size| size != count) {
                     return Err(err(
@@ -1316,10 +1748,28 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
                         30,
                     )
                 })?;
-                Ok(count)
+                let expected = format!("{:x}", digest.finalize());
+                let mut verify = temp.reopen().map_err(local_error)?;
+                let mut verify_digest = Sha256::new();
+                let mut verify_buffer = vec![0; IO_CHUNK];
+                loop {
+                    let size = verify.read(&mut verify_buffer).map_err(local_error)?;
+                    if size == 0 {
+                        break;
+                    }
+                    verify_digest.update(&verify_buffer[..size]);
+                }
+                if format!("{:x}", verify_digest.finalize()) != expected {
+                    return Err(err(
+                        "TRANSFER_VERIFICATION_FAILED",
+                        "The local download staging file did not match its streamed SHA-256 digest.",
+                        38,
+                    ));
+                }
+                Ok((count, expected))
             })();
             let close_result = session.close_handle(&handle);
-            let bytes = result?;
+            let (bytes, digest) = result?;
             close_result?;
             drop(output);
             if overwrite {
@@ -1329,17 +1779,25 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
                 temp.persist_noclobber(&local_path)
                     .map_err(|error| local_error(error.error))?;
             }
-            Ok(
-                json!({"server_id":profile.id,"local_path":local_path_display,"remote_path":remote,"bytes_transferred":bytes,"connection_mode":"direct","duration_ms":duration_ms(started)}),
-            )
+            let mut response = json!({"server_id":profile.id,"local_path":local_path_display,"remote_path":remote,"bytes_transferred":bytes,"connection_mode":"direct","duration_ms":duration_ms(started)});
+            if staged {
+                response["sha256"] = json!(digest);
+                response["verified"] = json!(true);
+            }
+            Ok(response)
         }
         FileAction::Mkdir {
             server_id,
             remote_path: path,
+            storage_root,
             ..
         } => {
             let (profile, mut session) = open_session(root, &server_id)?;
-            let path_bytes = remote_path(&path)?;
+            let path_bytes = if let Some(storage_root) = storage_root.as_deref() {
+                scoped_remote_path(&mut session, storage_root, &path, true)?
+            } else {
+                remote_path(&path)?
+            };
             let mut body = Vec::new();
             put_string(&mut body, &path_bytes)?;
             body.extend_from_slice(&4u32.to_be_bytes());
@@ -1366,6 +1824,7 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
         FileAction::Delete {
             server_id,
             remote_path: path,
+            storage_root,
             ..
         } => {
             if path.trim_end_matches('/').is_empty() || protected_path_component(&path) {
@@ -1376,7 +1835,11 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
                 ));
             }
             let (profile, mut session) = open_session(root, &server_id)?;
-            let path_bytes = remote_path(&path)?;
+            let path_bytes = if let Some(storage_root) = storage_root.as_deref() {
+                scoped_remote_path(&mut session, storage_root, &path, false)?
+            } else {
+                remote_path(&path)?
+            };
             let attrs = session.stat(&path_bytes, false)?;
             let directory = attrs.mode.is_some_and(|mode| mode & 0o170000 == 0o040000);
             if directory {
@@ -1472,6 +1935,24 @@ pub fn run(root: &Path, action: FileAction) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_scope_paths_are_strict_relative_paths() {
+        assert!(valid_scoped_root("/home/user/OPX"));
+        assert!(valid_scoped_root("Documents"));
+        assert!(!valid_scoped_root("../outside"));
+        assert!(!valid_scoped_root("/home//user"));
+        assert!(!valid_scoped_root("C:/outside"));
+        assert!(valid_scoped_relative("Documents/客户 01.pdf"));
+        assert!(valid_scoped_relative("."));
+        assert!(!valid_scoped_relative("/etc/passwd"));
+        assert!(!valid_scoped_relative("../outside"));
+        assert!(!valid_scoped_relative("a//b"));
+        assert!(!valid_scoped_relative("a/./b"));
+        assert!(!valid_scoped_relative("a\\\\b"));
+        assert!(!valid_scoped_relative("C:/outside"));
+        assert!(!valid_scoped_relative("a\\0b"));
+    }
 
     #[test]
     fn parses_sftp_attributes_and_path_types() {

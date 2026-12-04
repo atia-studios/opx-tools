@@ -104,7 +104,7 @@ uuid = "1"
 EOF
 mkdir -p "$TEST_HOME/rust/src"
 cat > "$TEST_HOME/rust/src/main.rs" <<'RS'
-use opx_connect_sdk::{NewSyncProfile, OpxConnect, SyncApproval, SyncDirection};
+use opx_connect_sdk::{NewSyncProfile, OpxConnect, SyncApproval, SyncDirection, TransferOptions};
 use serde_json::{Value, json};
 use std::{env, fs};
 use uuid::Uuid;
@@ -116,7 +116,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = env::var("OPX_TEST_REMOTE_ROOT")?;
     let opx = OpxConnect::from_path(binary).await?;
     assert!(!opx.system().version().await?.is_empty());
-    assert!(opx.system().capabilities().await?.file_access.is_some());
+    let capabilities = opx.system().capabilities().await?;
+    let file_access = capabilities.file_access.as_ref().expect("file access capabilities");
+    assert_eq!(file_access.additional.get("transfer_api_version").and_then(Value::as_u64), Some(2));
+    assert_eq!(file_access.additional.get("storage_scope_version").and_then(Value::as_u64), Some(1));
+    assert_eq!(file_access.additional.get("transfer_progress").and_then(Value::as_bool), Some(true));
     let servers = opx.servers().await?;
     assert!(servers.iter().any(|server| server.id == server_id));
     let cloud = opx.server(server_id);
@@ -132,6 +136,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cloud.files().upload(&source, &format!("{rust_dir}/document.txt")).await?;
     cloud.files().download(&format!("{rust_dir}/document.txt"), &downloaded).await?;
     assert_eq!(fs::read(&source)?, fs::read(&downloaded)?);
+    let verified_path = format!("{rust_dir}/verified.txt");
+    let uploaded = cloud.files().upload_verified(&source, &verified_path, TransferOptions::default()).await?;
+    assert!(uploaded.verified && uploaded.sha256.len() == 64);
+    let verified_download = env::var("OPX_TEST_V2_DOWNLOAD_FILE")?;
+    let downloaded_result = cloud.files().download_verified(&verified_path, &verified_download, TransferOptions::default()).await?;
+    assert!(downloaded_result.verified);
+    assert_eq!(fs::read(&source)?, fs::read(&verified_download)?);
+    let cancel_source = env::var("OPX_TEST_CANCEL_FILE")?;
+    fs::write(&cancel_source, vec![b'x'; 8 * 1024 * 1024])?;
+    let transfer_options = TransferOptions::default();
+    let cancellation = transfer_options.clone();
+    let transfer_options = transfer_options.with_progress(move |progress| {
+        if progress.bytes_transferred >= 32 * 1024 { cancellation.cancel(); }
+    });
+    let cancelled = cloud.files().upload_verified(&cancel_source, &format!("{rust_dir}/cancelled.bin"), transfer_options).await.unwrap_err();
+    assert_eq!(cancelled.code, "TRANSFER_CANCELLED");
+    assert!(!cloud.files().list(&rust_dir).await?.entries.iter().any(|entry| entry.name.starts_with(".opx-transfer-")));
     let error = cloud.files().mkdir(&rust_dir).await.unwrap_err();
     assert_eq!(error.code, "REMOTE_FILE_ALREADY_EXISTS");
 
@@ -148,6 +169,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reopened = opx.storage().open("com.opx.business", server_id, None).await?;
     assert_eq!(reopened.binding().remote_root, root);
     assert_eq!(reopened.read_json::<Value>("Data/client.json").await?, record);
+    storage.mkdir_scoped("ScopedV2").await?;
+    let scoped_upload = storage.upload_verified(&source, "ScopedV2/verified.txt", TransferOptions::default()).await?;
+    assert!(scoped_upload.verified);
+    let scoped_download = env::var("OPX_TEST_SCOPED_DOWNLOAD_FILE")?;
+    storage.download_verified("ScopedV2/verified.txt", &scoped_download, TransferOptions::default()).await?;
+    assert_eq!(fs::read(&source)?, fs::read(&scoped_download)?);
+    storage.create_json_verified("Data/v2-client.json", &json!({"id":"scoped-001"}), TransferOptions::default()).await?;
+    let scoped_record: Value = storage.read_json_scoped("Data/v2-client.json").await?;
+    assert_eq!(scoped_record["id"], "scoped-001");
+    assert_eq!(storage.delete("ScopedV2").await.unwrap_err().code, "REMOTE_DIRECTORY_NOT_EMPTY");
+    storage.delete("ScopedV2/verified.txt").await?;
+    storage.delete("ScopedV2").await?;
+    assert_eq!(storage.delete("/etc/passwd").await.unwrap_err().code, "APP_STORAGE_PATH_INVALID");
     let invalid_id = match opx.storage().open("bad", server_id, Some(&root)).await {
         Ok(_) => panic!("invalid app id unexpectedly opened"),
         Err(error) => error,
@@ -189,11 +223,12 @@ RS
 
 REMOTE_CREATED=1
 printf 'TypeScript SDK fixture transfer 雪\n' > "$TEST_HOME/ts-source.txt"
-CARGO_HOME="$CARGO_HOME_DIR" RUSTUP_HOME="$RUSTUP_HOME_DIR" OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_LOCAL_FILE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD_FILE="$TEST_HOME/downloads/ts-download.txt" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$ROOT/sdk/typescript/dist/index.js" \
+CARGO_HOME="$CARGO_HOME_DIR" RUSTUP_HOME="$RUSTUP_HOME_DIR" OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_LOCAL_FILE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD_FILE="$TEST_HOME/downloads/ts-download.txt" OPX_TEST_V2_DOWNLOAD_FILE="$TEST_HOME/downloads/rust-v2.txt" OPX_TEST_SCOPED_DOWNLOAD_FILE="$TEST_HOME/downloads/rust-scoped.txt" OPX_TEST_CANCEL_FILE="$TEST_HOME/cancel-source.bin" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$ROOT/sdk/typescript/dist/index.js" \
 HOME="$TEST_HOME" USERPROFILE="$TEST_HOME" cargo run --offline --manifest-path "$TEST_HOME/rust/Cargo.toml" --quiet
 cmp "$TEST_HOME/ts-source.txt" "$TEST_HOME/downloads/ts-download.txt"
+"${COMPOSE[@]}" exec -T sshd sh -eu -c 'ln -s /etc "$1/rust/symlink-escape"' sh "$REMOTE_ROOT"
 
-OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_SOURCE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD="$TEST_HOME/downloads/node-download.txt" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$ROOT/sdk/typescript/dist/index.js" \
+OPX_CONNECT_BIN="$BINARY" OPX_TEST_SERVER_ID="$SERVER_ID" OPX_TEST_REMOTE_ROOT="$REMOTE_ROOT" OPX_TEST_SOURCE="$TEST_HOME/ts-source.txt" OPX_TEST_DOWNLOAD="$TEST_HOME/downloads/node-download.txt" OPX_TEST_V2_DOWNLOAD="$TEST_HOME/downloads/node-v2.txt" OPX_TEST_SCOPED_DOWNLOAD="$TEST_HOME/downloads/node-scoped.txt" OPX_TEST_CANCEL_FILE="$TEST_HOME/node-cancel.bin" OPX_TEST_LOCAL_SYNC="$TEST_HOME/local-sync" OPX_TS_SDK="$ROOT/sdk/typescript/dist/index.js" \
 HOME="$TEST_HOME" USERPROFILE="$TEST_HOME" node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
@@ -202,6 +237,9 @@ const opx = await OPXConnect.create({ executablePath: process.env.OPX_CONNECT_BI
 const info = await opx.system.info();
 assert.ok(info.version);
 assert.ok(info.capabilities.file_access.available);
+assert.equal(info.capabilities.file_access.transfer_api_version, 2);
+assert.equal(info.capabilities.file_access.storage_scope_version, 1);
+assert.equal(info.capabilities.file_access.transfer_progress, true);
 const servers = await opx.servers.list();
 assert.ok(servers.some((server) => server.id === process.env.OPX_TEST_SERVER_ID));
 const cloud = opx.server(process.env.OPX_TEST_SERVER_ID);
@@ -212,8 +250,20 @@ const nodeDir = `${root}/node`;
 await cloud.files.mkdir(nodeDir);
 await cloud.files.upload(process.env.OPX_TEST_SOURCE, `${nodeDir}/document.txt`);
 await cloud.files.download(`${nodeDir}/document.txt`, process.env.OPX_TEST_DOWNLOAD);
-const { readFile } = await import('node:fs/promises');
+const { readFile, writeFile } = await import('node:fs/promises');
 assert.deepEqual(await readFile(process.env.OPX_TEST_SOURCE), await readFile(process.env.OPX_TEST_DOWNLOAD));
+let progressEvents = 0;
+const verifiedUpload = await cloud.files.uploadVerified(process.env.OPX_TEST_SOURCE, `${nodeDir}/verified.txt`, { onProgress: () => { progressEvents++; } });
+assert.equal(verifiedUpload.verified, true);
+assert.equal(verifiedUpload.sha256.length, 64);
+assert.ok(progressEvents > 0);
+const verifiedDownload = await cloud.files.downloadVerified(`${nodeDir}/verified.txt`, process.env.OPX_TEST_V2_DOWNLOAD);
+assert.equal(verifiedDownload.verified, true);
+assert.deepEqual(await readFile(process.env.OPX_TEST_SOURCE), await readFile(process.env.OPX_TEST_V2_DOWNLOAD));
+await writeFile(process.env.OPX_TEST_CANCEL_FILE, Buffer.alloc(8 * 1024 * 1024, 120));
+const controller = new AbortController();
+await assert.rejects(() => cloud.files.uploadVerified(process.env.OPX_TEST_CANCEL_FILE, `${nodeDir}/cancelled.bin`, { signal: controller.signal, onProgress: (progress) => { if (progress.bytes_transferred >= 32 * 1024) controller.abort(); } }), (error) => error instanceof OpxError && error.code === 'TRANSFER_CANCELLED');
+assert.ok(!(await cloud.files.list(nodeDir)).entries.some((entry) => entry.name.startsWith('.opx-transfer-')));
 await assert.rejects(() => cloud.files.stat(`${nodeDir}/missing.txt`), (error) => error instanceof OpxError && Boolean(error.code));
 const storage = await opx.storage.open({ appId: 'com.opx.business', serverId: process.env.OPX_TEST_SERVER_ID });
 assert.equal(storage.binding.remoteRoot, root);
@@ -226,9 +276,21 @@ await secondStorage.mkdir('Data');
 await secondStorage.upload(process.env.OPX_TEST_SOURCE, 'Documents/upload.txt');
 await secondStorage.writeJson('Data/node-record.json', { id: 'node-001' });
 assert.equal((await secondStorage.readJson('Data/node-record.json')).id, 'node-001');
+await secondStorage.mkdirScoped('ScopedV2');
+const scopedResult = await secondStorage.uploadVerified(process.env.OPX_TEST_SOURCE, 'ScopedV2/verified.txt');
+assert.equal(scopedResult.verified, true);
+await secondStorage.downloadVerified('ScopedV2/verified.txt', process.env.OPX_TEST_SCOPED_DOWNLOAD);
+assert.deepEqual(await readFile(process.env.OPX_TEST_SOURCE), await readFile(process.env.OPX_TEST_SCOPED_DOWNLOAD));
+await secondStorage.writeJsonVerified('Data/v2-record.json', { id: 'scoped-node-001' });
+assert.equal((await secondStorage.readJsonScoped('Data/v2-record.json')).id, 'scoped-node-001');
+await assert.rejects(() => secondStorage.delete('ScopedV2'), (error) => error instanceof OpxError && error.code === 'REMOTE_DIRECTORY_NOT_EMPTY');
+await secondStorage.delete('ScopedV2/verified.txt');
+await secondStorage.delete('ScopedV2');
+await assert.rejects(() => storage.listScoped('rust/symlink-escape'), (error) => error instanceof OpxError && error.code === 'APP_STORAGE_SYMLINK_REJECTED');
+await assert.rejects(() => secondStorage.delete('../escape'), (error) => error instanceof OpxError && error.code === 'APP_STORAGE_PATH_INVALID');
 await assert.rejects(() => secondStorage.writeJson('Data/node-record.json', { id: 'overwrite' }), (error) => error instanceof OpxError && error.code === 'REMOTE_FILE_ALREADY_EXISTS');
 await assert.rejects(() => secondStorage.replaceJson('Data/node-record.json', {}), (error) => error instanceof OpxError && error.code === 'APP_STORAGE_SAFE_REPLACE_UNAVAILABLE');
-for (const invalid of ['/absolute', '../escape', 'a/../b']) await assert.rejects(() => secondStorage.list(invalid), (error) => error instanceof OpxError && error.code === 'APP_STORAGE_PATH_INVALID');
+for (const invalid of ['/absolute', '../escape', 'a/../b', 'a//b', 'C:/outside']) await assert.rejects(() => secondStorage.list(invalid), (error) => error instanceof OpxError && error.code === 'APP_STORAGE_PATH_INVALID');
 await assert.rejects(() => opx.storage.open({ appId: 'bad', serverId: process.env.OPX_TEST_SERVER_ID, approvedRemoteRoot: root }), (error) => error instanceof OpxError && error.code === 'APP_STORAGE_APP_ID_INVALID');
 await assert.rejects(() => opx.storage.open({ appId: 'com.opx.business', serverId: process.env.OPX_TEST_SERVER_ID, approvedRemoteRoot: `${root}/wrong` }), (error) => error instanceof OpxError && error.code === 'APP_STORAGE_BINDING_ROOT_MISMATCH');
 const concurrentApps = ['com.opx.test.parallel1', 'com.opx.test.parallel2', 'com.opx.test.parallel3'];
@@ -261,6 +323,11 @@ const tauri = new TauriOpxTransport(async (command) => { invoked = command; retu
 await tauri.request({ kind: 'servers.list' });
 assert.equal(invoked, 'list_servers');
 await assert.rejects(() => tauri.request({ kind: 'sync.list' }), (error) => error instanceof OpxError && error.code === 'OPX_UNSUPPORTED_OPERATION');
+const legacy = OPXConnect.fromTransport({ request: async (operation) => {
+  if (operation.kind === 'system.info') return { version: '0.1.0', capabilities: { file_access: { available: true, api_version: 1, operations: ['list', 'stat', 'read', 'upload', 'download', 'mkdir'] } } };
+  throw new Error(`Unexpected legacy transport operation: ${operation.kind}`);
+} });
+await assert.rejects(() => legacy.server(process.env.OPX_TEST_SERVER_ID).files.uploadVerified(process.env.OPX_TEST_SOURCE, 'legacy-check.txt'), (error) => error instanceof OpxError && error.code === 'OPX_UNSUPPORTED_CAPABILITY');
 console.log('TypeScript SDK fixture checks passed');
 JS
 

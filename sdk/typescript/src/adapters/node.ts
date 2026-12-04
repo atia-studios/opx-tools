@@ -1,5 +1,5 @@
-import { execFile as execFileCallback } from "node:child_process";
-import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, rmdir, stat, unlink } from "node:fs/promises";
+import { execFile as execFileCallback, spawn } from "node:child_process";
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
@@ -48,6 +48,30 @@ export class NodeOpxTransport implements OpxTransport {
       const version = versionOutput.stdout.trim().replace(/^opx-connect\s+/, "");
       return { version, capabilities } as T;
     }
+    if (operation.kind === "files.uploadVerified" || operation.kind === "files.downloadVerified") {
+      const info = await this.request<{ capabilities?: Capabilities }>({ kind: "system.info" });
+      const files = info.capabilities?.file_access;
+      const capability = operation.kind === "files.uploadVerified" ? "verified_upload" : "verified_download";
+      if (!files?.available || files.transfer_api_version !== 2 || files.transfer_progress !== true || !files.operations.includes(capability)) {
+        throw new OpxError("OPX_UNSUPPORTED_CAPABILITY", `The installed OPX Connect engine does not support required file capability ${capability}.`);
+      }
+      if (operation.storageRoot !== undefined && files.storage_scope_version !== 1) {
+        throw new OpxError("OPX_UNSUPPORTED_CAPABILITY", "The installed OPX Connect engine does not support enforced storage-root-scoped file operations.");
+      }
+      const args = operation.kind === "files.uploadVerified"
+        ? ["files", "upload", operation.serverId, operation.localPath, operation.remotePath]
+        : ["files", "download", operation.serverId, operation.remotePath, operation.localPath];
+      args.push("--staged", "--progress", "--json");
+      if (operation.storageRoot !== undefined) args.push("--storage-root", operation.storageRoot);
+      return this.transfer<T>(args, operation.kind === "files.uploadVerified" ? "files upload" : "files download", operation.options);
+    }
+    if (operation.kind === "files.delete") {
+      const info = await this.request<{ capabilities?: Capabilities }>({ kind: "system.info" });
+      const files = info.capabilities?.file_access;
+      if (!files?.available || files.storage_scope_version !== 1 || !files.operations.includes("storage_scoped_delete")) {
+        throw new OpxError("OPX_UNSUPPORTED_CAPABILITY", "The installed OPX Connect engine does not support storage-scoped deletion.");
+      }
+    }
     if (operation.kind === "manager.status") {
       try { return await this.json<T>("status", ["daemon", "status", "--json"]); }
       catch (error) {
@@ -67,6 +91,14 @@ export class NodeOpxTransport implements OpxTransport {
           await file.writeFile(bytes);
           await file.sync();
         } finally { await file.close(); }
+        if (operation.storageRoot !== undefined) {
+          const info = await this.request<{ capabilities?: Capabilities }>({ kind: "system.info" });
+          const files = info.capabilities?.file_access;
+          if (!files?.available || files.storage_scope_version !== 1 || files.transfer_api_version !== 2 || files.transfer_progress !== true || !files.operations.includes("verified_upload")) {
+            throw new OpxError("OPX_UNSUPPORTED_CAPABILITY", "The installed OPX Connect engine does not support verified storage-root-scoped text creation.");
+          }
+          return await this.transfer<T>(["files", "upload", operation.serverId, localPath, operation.remotePath, "--staged", "--progress", "--storage-root", operation.storageRoot, "--json"], "files upload", operation.options);
+        }
         return await this.json<T>("files upload", ["files", "upload", operation.serverId, localPath, operation.remotePath, "--json"]);
       } finally { await unlink(localPath).catch(() => undefined); }
     }
@@ -78,6 +110,85 @@ export class NodeOpxTransport implements OpxTransport {
     }
     const command = commandFor(operation);
     return this.json<T>(command.expected, command.args);
+  }
+
+  private async transfer<T>(args: string[], expected: string, options: { signal?: AbortSignal; onProgress?: (progress: { bytes_transferred: number; total_bytes: number | null }) => void } = {}): Promise<T> {
+    const directory = join(tmpdir(), `opx-sdk-transfer-${process.pid}-${randomUUID()}`);
+    const cancelFile = join(directory, "cancel");
+    await mkdir(directory, { mode: 0o700 });
+    let markerWrite: Promise<void> | undefined;
+    let markerError: unknown;
+    const requestCancel = () => {
+      markerWrite ??= writeFile(cancelFile, "cancel", { flag: "wx", mode: 0o600 }).catch((error: unknown) => { markerError = error; });
+      return markerWrite;
+    };
+    const signal = options.signal;
+    const onAbort = () => { void requestCancel(); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) await requestCancel();
+    return new Promise<T>((resolvePromise, rejectPromise) => {
+      const child = spawn(this.executablePath, [...args, "--cancel-file", cancelFile], { stdio: ["ignore", "pipe", "pipe"] });
+      const stdout: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let stderrBuffer = "";
+      let overflow = false;
+      let forceTimer: NodeJS.Timeout | undefined;
+      const timeout = setTimeout(() => {
+        void requestCancel().finally(() => { forceTimer = setTimeout(() => child.kill(), 2500); });
+      }, 30 * 60 * 1000);
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBytes += chunk.byteLength;
+        if (stdoutBytes > OUTPUT_LIMIT) {
+          overflow = true;
+          child.kill();
+        } else stdout.push(chunk);
+      });
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        stderrBytes += Buffer.byteLength(chunk);
+        if (stderrBytes > OUTPUT_LIMIT) {
+          overflow = true;
+          child.kill();
+          return;
+        }
+        stderrBuffer += chunk;
+        let newline = stderrBuffer.indexOf("\n");
+        while (newline >= 0) {
+          const line = stderrBuffer.slice(0, newline).replace(/\r$/, "");
+          stderrBuffer = stderrBuffer.slice(newline + 1);
+          if (line.startsWith("OPX_PROGRESS ")) {
+            try { options.onProgress?.(JSON.parse(line.slice("OPX_PROGRESS ".length)) as { bytes_transferred: number; total_bytes: number | null }); } catch { /* Progress observers cannot fail a transfer. */ }
+          }
+          newline = stderrBuffer.indexOf("\n");
+        }
+      });
+      child.once("error", (error) => {
+        clearTimeout(timeout);
+        if (forceTimer) clearTimeout(forceTimer);
+        signal?.removeEventListener("abort", onAbort);
+        void rm(directory, { recursive: true, force: true });
+        rejectPromise(new OpxError("OPX_CONNECT_CANNOT_RUN", error.message));
+      });
+      child.once("close", async (code) => {
+        clearTimeout(timeout);
+        if (forceTimer) clearTimeout(forceTimer);
+        signal?.removeEventListener("abort", onAbort);
+        await markerWrite;
+        await rm(directory, { recursive: true, force: true });
+        if (overflow) return rejectPromise(new OpxError("OPX_RESPONSE_TOO_LARGE", "OPX Connect returned more output than the SDK limit."));
+        if (markerError) return rejectPromise(new OpxError("TRANSFER_CANCEL_CONTROL_INVALID", "Could not create the transfer cancellation marker."));
+        let response: unknown;
+        try { response = JSON.parse(Buffer.concat(stdout).toString("utf8")); }
+        catch { return rejectPromise(new OpxError("OPX_INVALID_RESPONSE", "OPX Connect returned invalid transfer JSON.")); }
+        if (!response || typeof response !== "object") return rejectPromise(new OpxError("OPX_INVALID_RESPONSE", "OPX Connect returned an invalid transfer response."));
+        const envelope = response as { schema_version?: number; command?: string; ok?: boolean; data?: T; error?: { code?: string; message?: string; details?: unknown } };
+        if (envelope.schema_version !== 1 || envelope.command !== expected || typeof envelope.ok !== "boolean") return rejectPromise(new OpxError("OPX_CONNECT_INCOMPATIBLE", "OPX Connect returned an unsupported CLI response schema."));
+        if (!envelope.ok || code !== 0) return rejectPromise(new OpxError(envelope.error?.code ?? "OPX_OPERATION_FAILED", envelope.error?.message ?? "OPX Connect transfer failed.", envelope.error?.details));
+        if (envelope.data === undefined) return rejectPromise(new OpxError("OPX_INVALID_RESPONSE", "OPX Connect omitted transfer data."));
+        resolvePromise(envelope.data);
+      });
+    });
   }
 
   private async json<T>(expected: string, args: string[], timeout = 120_000): Promise<T> {
@@ -197,7 +308,7 @@ async function acquireStorageLock(directory: string): Promise<string> {
   }
 }
 
-function commandFor(operation: Exclude<OpxOperation, { kind: "storage.readBindings" | "storage.writeBindings" | "sync.initialize" }>): { expected: string; args: string[] } {
+function commandFor(operation: Exclude<OpxOperation, { kind: "storage.readBindings" | "storage.writeBindings" | "sync.initialize" | "files.uploadVerified" | "files.downloadVerified" }>): { expected: string; args: string[] } {
   switch (operation.kind) {
     case "system.info": return { expected: "capabilities", args: ["capabilities", "--json"] };
     case "servers.list": return { expected: "list", args: ["list", "--json"] };
@@ -208,13 +319,13 @@ function commandFor(operation: Exclude<OpxOperation, { kind: "storage.readBindin
       const action = operation.kind.slice("connection.".length);
       return { expected: action, args: [action, operation.serverId, "--json"] };
     }
-    case "files.list": case "files.stat": case "files.readText": case "files.mkdir": {
+    case "files.list": case "files.stat": case "files.readText": case "files.mkdir": case "files.delete": {
       const action = operation.kind === "files.readText" ? "read" : operation.kind.slice("files.".length);
-      return { expected: `files ${action}`, args: ["files", action, operation.serverId, operation.path, "--json"] };
+      return { expected: `files ${action}`, args: ["files", action, operation.serverId, operation.path, ...(operation.storageRoot ? ["--storage-root", operation.storageRoot] : []), "--json"] };
     }
-    case "files.upload": return { expected: "files upload", args: ["files", "upload", operation.serverId, operation.localPath, operation.remotePath, ...(operation.overwrite ? ["--overwrite"] : []), "--json"] };
+    case "files.upload": return { expected: "files upload", args: ["files", "upload", operation.serverId, operation.localPath, operation.remotePath, ...(operation.overwrite ? ["--overwrite"] : []), ...(operation.storageRoot ? ["--storage-root", operation.storageRoot] : []), "--json"] };
     case "files.createText": throw new OpxError("OPX_UNSUPPORTED_OPERATION", "Text creation must use the bounded exclusive-create adapter path.");
-    case "files.download": return { expected: "files download", args: ["files", "download", operation.serverId, operation.remotePath, operation.localPath, ...(operation.overwrite ? ["--overwrite"] : []), "--json"] };
+    case "files.download": return { expected: "files download", args: ["files", "download", operation.serverId, operation.remotePath, operation.localPath, ...(operation.overwrite ? ["--overwrite"] : []), ...(operation.storageRoot ? ["--storage-root", operation.storageRoot] : []), "--json"] };
     case "sync.list": return { expected: "sync list", args: ["sync", "list", "--json"] };
     case "sync.add": return { expected: "sync add", args: ["sync", "add", operation.profile.serverId, "--name", operation.profile.name, "--local", operation.profile.localPath, "--remote", operation.profile.remotePath, "--direction", operation.profile.direction ?? "bidirectional", "--json"] };
     case "sync.plan": case "sync.status": case "sync.run": case "sync.pause": case "sync.resume": case "sync.remove": {

@@ -3,10 +3,14 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     env, fs,
-    io::{Read, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -40,6 +44,50 @@ impl std::fmt::Display for OpxError {
 }
 impl std::error::Error for OpxError {}
 pub type Result<T> = std::result::Result<T, OpxError>;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub bytes_transferred: u64,
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TransferResult {
+    pub server_id: Uuid,
+    pub local_path: String,
+    pub remote_path: String,
+    pub bytes_transferred: u64,
+    pub sha256: String,
+    pub verified: bool,
+    pub duration_ms: u64,
+    pub connection_mode: String,
+}
+
+#[derive(Clone)]
+pub struct TransferOptions {
+    cancelled: Arc<AtomicBool>,
+    progress: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
+}
+impl Default for TransferOptions {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            progress: None,
+        }
+    }
+}
+impl TransferOptions {
+    pub fn with_progress(
+        mut self,
+        callback: impl Fn(TransferProgress) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress = Some(Arc::new(callback));
+        self
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Capabilities {
@@ -264,6 +312,85 @@ impl OpxConnect {
         let data = self.request(args, command).await?;
         serde_json::from_value(data).map_err(|_| invalid_response("command data"))
     }
+    fn require_storage_scope(&self) -> Result<()> {
+        let supported = self.capabilities.file_access.as_ref().is_some_and(|files| {
+            files.available
+                && files
+                    .additional
+                    .get("storage_scope_version")
+                    .and_then(Value::as_u64)
+                    == Some(1)
+        });
+        if supported {
+            Ok(())
+        } else {
+            Err(OpxError::new(
+                "OPX_UNSUPPORTED_CAPABILITY",
+                "The installed OPX Connect engine does not support enforced storage-root-scoped file operations.",
+            ))
+        }
+    }
+    fn require_transfer_capability(&self, name: &str) -> Result<()> {
+        let files = self.capabilities.file_access.as_ref();
+        let supported = files.is_some_and(|files| {
+            files.available
+                && files
+                    .additional
+                    .get("transfer_api_version")
+                    .and_then(Value::as_u64)
+                    == Some(2)
+                && files
+                    .additional
+                    .get("transfer_progress")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && files.operations.iter().any(|operation| operation == name)
+        });
+        if supported {
+            Ok(())
+        } else {
+            Err(OpxError::new(
+                "OPX_UNSUPPORTED_CAPABILITY",
+                format!(
+                    "The installed OPX Connect engine does not support required file capability `{name}`."
+                ),
+            ))
+        }
+    }
+    async fn transfer(
+        &self,
+        mut args: Vec<String>,
+        command: &'static str,
+        capability: &'static str,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        self.require_transfer_capability(capability)?;
+        let cancel_directory = create_transfer_directory()?;
+        let cancel_file = cancel_directory.join("cancel");
+        let cancel_path = match local_path_argument(&cancel_file) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = fs::remove_dir(&cancel_directory);
+                return Err(error);
+            }
+        };
+        args.extend([
+            "--staged".into(),
+            "--progress".into(),
+            "--cancel-file".into(),
+            cancel_path,
+        ]);
+        let binary = self.binary.as_ref().clone();
+        let cancelled = options.cancelled.clone();
+        let progress = options.progress.clone();
+        let result = task::spawn_blocking(move || {
+            run_json_with_transfer(&binary, command, &args, cancelled, progress, cancel_file)
+        })
+        .await
+        .map_err(|_| OpxError::new("SDK_WORKER_FAILED", "OPX Connect transfer worker failed."))?;
+        let _ = fs::remove_dir(cancel_directory);
+        result
+    }
 }
 
 pub struct SystemApi {
@@ -434,6 +561,40 @@ impl FilesApi {
             )
             .await
     }
+    pub async fn upload_verified(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        self.upload_verified_scoped(local, remote, None, options)
+            .await
+    }
+    async fn upload_verified_scoped(
+        &self,
+        local: impl AsRef<Path>,
+        remote: &str,
+        storage_root: Option<&str>,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        if storage_root.is_some() {
+            self.client.require_storage_scope()?;
+        }
+        let mut args = vec![
+            "files".into(),
+            "upload".into(),
+            self.id.clone(),
+            local_path_argument(local.as_ref())?,
+            remote.into(),
+            "--json".into(),
+        ];
+        if let Some(root) = storage_root {
+            args.extend(["--storage-root".into(), root.into()]);
+        }
+        self.client
+            .transfer(args, "files upload", "verified_upload", options)
+            .await
+    }
     pub async fn download(&self, remote: &str, local: impl AsRef<Path>) -> Result<Value> {
         self.client
             .request(
@@ -463,6 +624,40 @@ impl FilesApi {
                 ],
                 "files download",
             )
+            .await
+    }
+    pub async fn download_verified(
+        &self,
+        remote: &str,
+        local: impl AsRef<Path>,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        self.download_verified_scoped(remote, local, None, options)
+            .await
+    }
+    async fn download_verified_scoped(
+        &self,
+        remote: &str,
+        local: impl AsRef<Path>,
+        storage_root: Option<&str>,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        if storage_root.is_some() {
+            self.client.require_storage_scope()?;
+        }
+        let mut args = vec![
+            "files".into(),
+            "download".into(),
+            self.id.clone(),
+            remote.into(),
+            local_path_argument(local.as_ref())?,
+            "--json".into(),
+        ];
+        if let Some(root) = storage_root {
+            args.extend(["--storage-root".into(), root.into()]);
+        }
+        self.client
+            .transfer(args, "files download", "verified_download", options)
             .await
     }
 }
@@ -714,6 +909,150 @@ impl AppStorage {
             .download(&self.remote(relative)?, local)
             .await
     }
+    pub async fn list_scoped(&self, relative: &str) -> Result<DirectoryListing> {
+        self.client.require_storage_scope()?;
+        validate_relative_path(relative)?;
+        self.client
+            .typed(
+                vec![
+                    "files".into(),
+                    "list".into(),
+                    self.binding.server_id.to_string(),
+                    relative.into(),
+                    "--storage-root".into(),
+                    self.binding.remote_root.clone(),
+                    "--json".into(),
+                ],
+                "files list",
+            )
+            .await
+    }
+    pub async fn mkdir_scoped(&self, relative: &str) -> Result<Value> {
+        self.client.require_storage_scope()?;
+        validate_relative_path(relative)?;
+        self.client
+            .request(
+                vec![
+                    "files".into(),
+                    "mkdir".into(),
+                    self.binding.server_id.to_string(),
+                    relative.into(),
+                    "--storage-root".into(),
+                    self.binding.remote_root.clone(),
+                    "--json".into(),
+                ],
+                "files mkdir",
+            )
+            .await
+    }
+    pub async fn upload_verified(
+        &self,
+        local: impl AsRef<Path>,
+        relative: &str,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        validate_relative_path(relative)?;
+        self.client
+            .server(self.binding.server_id)
+            .files()
+            .upload_verified_scoped(local, relative, Some(&self.binding.remote_root), options)
+            .await
+    }
+    pub async fn download_verified(
+        &self,
+        relative: &str,
+        local: impl AsRef<Path>,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        validate_relative_path(relative)?;
+        self.client
+            .server(self.binding.server_id)
+            .files()
+            .download_verified_scoped(relative, local, Some(&self.binding.remote_root), options)
+            .await
+    }
+    pub async fn delete(&self, relative: &str) -> Result<Value> {
+        self.client.require_storage_scope()?;
+        validate_relative_path(relative)?;
+        self.client
+            .request(
+                vec![
+                    "files".into(),
+                    "delete".into(),
+                    self.binding.server_id.to_string(),
+                    relative.into(),
+                    "--storage-root".into(),
+                    self.binding.remote_root.clone(),
+                    "--json".into(),
+                ],
+                "files delete",
+            )
+            .await
+    }
+    pub async fn read_json_scoped<T: DeserializeOwned>(&self, relative: &str) -> Result<T> {
+        self.client.require_storage_scope()?;
+        validate_relative_path(relative)?;
+        let value = self
+            .client
+            .request(
+                vec![
+                    "files".into(),
+                    "read".into(),
+                    self.binding.server_id.to_string(),
+                    relative.into(),
+                    "--storage-root".into(),
+                    self.binding.remote_root.clone(),
+                    "--json".into(),
+                ],
+                "files read",
+            )
+            .await?;
+        let content = value
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_response("text file content"))?;
+        if content.len() > JSON_FILE_LIMIT {
+            return Err(OpxError::new(
+                "APP_STORAGE_JSON_TOO_LARGE",
+                "Application JSON records are limited to 1 MiB.",
+            ));
+        }
+        serde_json::from_str(content).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_JSON_INVALID",
+                "The remote application record is not valid JSON.",
+            )
+        })
+    }
+    pub async fn create_json_verified<T: Serialize>(
+        &self,
+        relative: &str,
+        value: &T,
+        options: TransferOptions,
+    ) -> Result<TransferResult> {
+        validate_relative_path(relative)?;
+        let json = serde_json::to_vec(value).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_JSON_INVALID",
+                "The application record could not be serialized as JSON.",
+            )
+        })?;
+        if json.len() > JSON_FILE_LIMIT {
+            return Err(OpxError::new(
+                "APP_STORAGE_JSON_TOO_LARGE",
+                "Application JSON records are limited to 1 MiB.",
+            ));
+        }
+        let local = temporary_json(&json)?;
+        let result = self
+            .client
+            .server(self.binding.server_id)
+            .files()
+            .upload_verified_scoped(&local, relative, Some(&self.binding.remote_root), options)
+            .await;
+        let _ = fs::remove_file(local);
+        result
+    }
     pub async fn read_json<T: DeserializeOwned>(&self, relative: &str) -> Result<T> {
         let value = self
             .client
@@ -815,7 +1154,12 @@ fn validate_app_id(id: &str) -> Result<()> {
     }
 }
 fn valid_storage_root(path: &str) -> bool {
-    if path.is_empty() || path.as_bytes().contains(&0) {
+    if path.is_empty()
+        || path.contains('\\')
+        || (path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && path.as_bytes().get(1) == Some(&b':'))
+        || path.as_bytes().contains(&0)
+    {
         return false;
     }
     if path == "." || path == "/" {
@@ -830,6 +1174,8 @@ fn valid_storage_root(path: &str) -> bool {
 pub fn validate_relative_path(path: &str) -> Result<()> {
     if path.is_empty()
         || path.starts_with('/')
+        || (path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && path.as_bytes().get(1) == Some(&b':'))
         || path.as_bytes().contains(&0)
         || path.contains('\\')
         || (path != "."
@@ -1209,7 +1555,49 @@ fn drain<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
     }
     (bytes, exceeded)
 }
+fn drain_progress<R: Read>(
+    reader: R,
+    limit: usize,
+    progress: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
+) -> (Vec<u8>, bool) {
+    let mut reader = BufReader::new(reader);
+    let mut bytes = Vec::new();
+    let mut line = Vec::new();
+    let mut exceeded = false;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Some(payload) = line.strip_prefix(b"OPX_PROGRESS ") {
+                    if let Ok(event) = serde_json::from_slice::<TransferProgress>(payload) {
+                        if let Some(callback) = &progress {
+                            let _ = catch_unwind(AssertUnwindSafe(|| callback(event)));
+                        }
+                    }
+                    continue;
+                }
+                let keep = limit.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&line[..line.len().min(keep)]);
+                exceeded |= line.len() > keep;
+            }
+        }
+    }
+    (bytes, exceeded)
+}
+
 fn run_process(binary: &Path, args: &[&str], timeout: Duration) -> Result<ProcessOutput> {
+    run_process_with_progress(binary, args, timeout, None, None, None)
+}
+
+fn run_process_with_progress(
+    binary: &Path,
+    args: &[&str],
+    timeout: Duration,
+    progress: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
+    cancellation: Option<Arc<AtomicBool>>,
+    cancel_file: Option<PathBuf>,
+) -> Result<ProcessOutput> {
     let mut child = Command::new(binary)
         .args(args)
         .stdin(Stdio::null())
@@ -1232,9 +1620,31 @@ fn run_process(binary: &Path, args: &[&str], timeout: Duration) -> Result<Proces
         )
     })?;
     let out_thread = thread::spawn(move || drain(stdout, STDOUT_LIMIT));
-    let err_thread = thread::spawn(move || drain(stderr, STDERR_LIMIT));
+    let err_thread = thread::spawn(move || drain_progress(stderr, STDERR_LIMIT, progress));
     let deadline = Instant::now() + timeout;
+    let mut marker_created = false;
     let status = loop {
+        if cancellation
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::SeqCst))
+            && !marker_created
+        {
+            if let Some(path) = &cancel_file {
+                use std::fs::OpenOptions;
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                if let Ok(mut marker) = options.open(path) {
+                    let _ = marker.write_all(b"cancel");
+                    let _ = marker.sync_all();
+                }
+            }
+            marker_created = true;
+        }
         if let Some(status) = child
             .try_wait()
             .map_err(|_| OpxError::new("OPX_PROCESS_ERROR", "Could not wait for OPX Connect."))?
@@ -1242,8 +1652,18 @@ fn run_process(binary: &Path, args: &[&str], timeout: Duration) -> Result<Proces
             break status;
         }
         if Instant::now() >= deadline {
+            if let Some(path) = &cancel_file {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path);
+                thread::sleep(Duration::from_secs(2));
+            }
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(path) = &cancel_file {
+                let _ = fs::remove_file(path);
+            }
             return Err(OpxError::new(
                 "OPX_CONNECT_TIMEOUT",
                 "OPX Connect did not respond within the allowed time.",
@@ -1251,6 +1671,9 @@ fn run_process(binary: &Path, args: &[&str], timeout: Duration) -> Result<Proces
         }
         thread::sleep(Duration::from_millis(20));
     };
+    if let Some(path) = &cancel_file {
+        let _ = fs::remove_file(path);
+    }
     let (stdout, out_exceeded) = out_thread.join().map_err(|_| {
         OpxError::new(
             "OPX_PROCESS_ERROR",
@@ -1314,6 +1737,114 @@ fn run_json_with_timeout(
         .cloned()
         .ok_or_else(|| invalid_response("data"))
 }
+fn run_json_with_transfer(
+    binary: &Path,
+    command: &str,
+    args: &[String],
+    cancelled: Arc<AtomicBool>,
+    progress: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
+    cancel_file: PathBuf,
+) -> Result<TransferResult> {
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_process_with_progress(
+        binary,
+        &refs,
+        Duration::from_secs(30 * 60),
+        progress,
+        Some(cancelled),
+        Some(cancel_file),
+    )?;
+    if output.exceeded {
+        return Err(OpxError::new(
+            "OPX_RESPONSE_TOO_LARGE",
+            "OPX Connect returned more output than the SDK limit.",
+        ));
+    }
+    let envelope: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| OpxError::new("OPX_INVALID_RESPONSE", "OPX Connect returned invalid JSON."))?;
+    if envelope.get("schema_version").and_then(Value::as_u64) != Some(SCHEMA_VERSION)
+        || envelope.get("command").and_then(Value::as_str) != Some(command)
+    {
+        return Err(OpxError::new(
+            "OPX_CONNECT_INCOMPATIBLE",
+            "OPX Connect returned an unsupported CLI schema or command response.",
+        ));
+    }
+    if envelope.get("ok").and_then(Value::as_bool) != Some(true) || !output.status.success() {
+        let error = envelope.get("error");
+        return Err(OpxError::new(
+            error
+                .and_then(|value| value.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("OPX_OPERATION_FAILED"),
+            error
+                .and_then(|value| value.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("OPX Connect operation failed."),
+        ));
+    }
+    serde_json::from_value(
+        envelope
+            .get("data")
+            .cloned()
+            .ok_or_else(|| invalid_response("data"))?,
+    )
+    .map_err(|_| invalid_response("transfer result"))
+}
+
+fn create_transfer_directory() -> Result<PathBuf> {
+    for _ in 0..8 {
+        let path = env::temp_dir().join(format!("opx-sdk-transfer-{}", Uuid::new_v4()));
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err() {
+                        let _ = fs::remove_dir(&path);
+                        return Err(OpxError::new(
+                            "TRANSFER_LOCAL_STAGING_FAILED",
+                            "Could not secure the private transfer control directory.",
+                        ));
+                    }
+                    let metadata = match fs::symlink_metadata(&path) {
+                        Ok(metadata) => metadata,
+                        Err(_) => {
+                            let _ = fs::remove_dir(&path);
+                            return Err(OpxError::new(
+                                "TRANSFER_LOCAL_STAGING_FAILED",
+                                "Could not verify the transfer control directory.",
+                            ));
+                        }
+                    };
+                    if !metadata.is_dir()
+                        || metadata.file_type().is_symlink()
+                        || metadata.uid() != unsafe { geteuid() }
+                    {
+                        let _ = fs::remove_dir(&path);
+                        return Err(OpxError::new(
+                            "TRANSFER_LOCAL_STAGING_FAILED",
+                            "The transfer control directory is not a private directory owned by the current user.",
+                        ));
+                    }
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(OpxError::new(
+                    "TRANSFER_LOCAL_STAGING_FAILED",
+                    "Could not create a private transfer control directory.",
+                ));
+            }
+        }
+    }
+    Err(OpxError::new(
+        "TRANSFER_LOCAL_STAGING_FAILED",
+        "Could not allocate a unique transfer control directory.",
+    ))
+}
+
 fn local_path_argument(path: &Path) -> Result<String> {
     path.to_str().map(str::to_owned).ok_or_else(|| {
         OpxError::new(
@@ -1401,6 +1932,7 @@ mod tests {
         assert!(validate_relative_path("../other").is_err());
         assert!(validate_relative_path("a//b").is_err());
         assert!(validate_relative_path("/etc/passwd").is_err());
+        assert!(validate_relative_path("C:/outside").is_err());
         assert!(validate_relative_path("a\\b").is_err());
         assert!(validate_relative_path("a\0b").is_err());
         assert!(validate_relative_path(".").is_ok());

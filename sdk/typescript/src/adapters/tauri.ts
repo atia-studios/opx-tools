@@ -21,17 +21,29 @@ export class TauriOpxTransport implements OpxTransport {
         return this.call<T>("get_manager_status");
       case "connection.reconnect": throw unsupported("Reconnect is not exposed by the registered Tauri commands.");
       case "connection.testFresh": throw unsupported("Fresh-authentication testing is not exposed by the registered Tauri commands.");
-      case "files.list": return this.call<T>("list_directory", { serverId: operation.serverId, path: operation.path });
-      case "files.stat": return this.call<T>("stat_remote_file", { serverId: operation.serverId, path: operation.path });
-      case "files.readText": return this.call<T>("read_text_file", { serverId: operation.serverId, path: operation.path });
+      case "files.list":
+        if (operation.storageRoot !== undefined) throw unsupported("Storage-root-scoped operations are not registered by this Tauri backend.");
+        return this.call<T>("list_directory", { serverId: operation.serverId, path: operation.path });
+      case "files.stat":
+        if (operation.storageRoot !== undefined) throw unsupported("Storage-root-scoped operations are not registered by this Tauri backend.");
+        return this.call<T>("stat_remote_file", { serverId: operation.serverId, path: operation.path });
+      case "files.readText":
+        if (operation.storageRoot !== undefined) throw unsupported("Storage-root-scoped operations are not registered by this Tauri backend.");
+        return this.call<T>("read_text_file", { serverId: operation.serverId, path: operation.path });
       case "files.createText": throw unsupported("This Tauri backend does not expose a bounded JSON-file creation command.");
+      case "files.uploadVerified": case "files.downloadVerified": throw unsupported("Verified staged transfer, progress and cancellation are not registered by this Tauri backend.");
       case "files.upload":
+        if (operation.storageRoot !== undefined) throw unsupported("Storage-root-scoped operations are not registered by this Tauri backend.");
         if (operation.overwrite) throw unsupported("This Tauri backend does not expose explicit upload replacement.");
         return this.call<T>("upload_file", { serverId: operation.serverId, localPath: operation.localPath, remotePath: operation.remotePath });
       case "files.download":
+        if (operation.storageRoot !== undefined) throw unsupported("Storage-root-scoped operations are not registered by this Tauri backend.");
         if (operation.overwrite) throw unsupported("This Tauri backend does not expose explicit download replacement.");
         return this.call<T>("download_file", { serverId: operation.serverId, remotePath: operation.remotePath, localPath: operation.localPath });
-      case "files.mkdir": return this.call<T>("create_directory", { serverId: operation.serverId, path: operation.path });
+      case "files.mkdir":
+        if (operation.storageRoot !== undefined) throw unsupported("Storage-root-scoped operations are not registered by this Tauri backend.");
+        return this.call<T>("create_directory", { serverId: operation.serverId, path: operation.path });
+      case "files.delete": throw unsupported("Storage-scoped deletion is not registered by this Tauri backend.");
       case "sync.list": case "sync.add": case "sync.plan": case "sync.initialize": case "sync.status": case "sync.run": case "sync.pause": case "sync.resume": case "sync.remove":
         throw unsupported("Synchronization requires narrow native Tauri commands that this application has not registered.");
       case "storage.readBindings": return this.call<T>("read_app_storage_bindings");
