@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 opx-connect-sdk = { path = "../../sdk/rust/opx-connect-sdk" }
+serde_json = "1"
 uuid = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

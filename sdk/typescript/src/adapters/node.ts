@@ -1,5 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { chmod, lstat, mkdir, open, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm, rmdir, stat, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -48,7 +49,7 @@ export class NodeOpxTransport implements OpxTransport {
       return { version, capabilities } as T;
     }
     if (operation.kind === "manager.status") {
-      try { return await this.json<T>("daemon status", ["daemon", "status", "--json"]); }
+      try { return await this.json<T>("status", ["daemon", "status", "--json"]); }
       catch (error) {
         if (error instanceof OpxError && ["MANAGER_NOT_RUNNING", "IPC_CONNECTION_FAILED"].includes(error.code)) return { manager: { available: false, state: "stopped", paused: false }, servers: [] } as T;
         throw error;
@@ -142,17 +143,56 @@ export class NodeOpxTransport implements OpxTransport {
   }
   private async writeBindings(bindings: StorageBinding[]): Promise<void> {
     if (!bindings.every(isStorageBinding) || new Set(bindings.map((item) => item.appId)).size !== bindings.length) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage bindings contain invalid or duplicate entries.");
-    if (Buffer.byteLength(JSON.stringify({ schema_version: 1, bindings }), "utf8") > 1024 * 1024) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage configuration exceeds its size limit.");
     await this.ensureStorageDirectories(true);
     const path = this.bindingPath();
     const directory = join(homedir(), ".opx", "config");
-    const temporary = join(directory, `.application-storage-${process.pid}-${Date.now()}.tmp`);
+    const lockPath = await acquireStorageLock(directory);
+    const temporary = join(directory, `.application-storage-${randomUUID()}.tmp`);
     try {
-      await writeFile(temporary, JSON.stringify({ schema_version: 1, bindings }, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
+      const merged = await this.readBindings();
+      for (const requested of bindings) {
+        const existing = merged.find((item) => item.appId === requested.appId);
+        if (existing) {
+          if (existing.serverId !== requested.serverId || existing.remoteRoot !== requested.remoteRoot) throw new OpxError("APP_STORAGE_BINDING_CONFLICT", "A concurrent update registered this application with a different server or storage root.");
+        } else {
+          merged.push(requested);
+        }
+      }
+      if (Buffer.byteLength(JSON.stringify({ schema_version: 1, bindings: merged }), "utf8") > 1024 * 1024) throw new OpxError("APP_STORAGE_CONFIG_INVALID", "Application storage configuration exceeds its size limit.");
+      const file = await open(temporary, "wx", 0o600);
+      try {
+        await file.writeFile(JSON.stringify({ schema_version: 1, bindings: merged }, null, 2), "utf8");
+        await file.sync();
+      } finally { await file.close(); }
       await rename(temporary, path);
-    } catch {
-      await import("node:fs/promises").then(({ rm }) => rm(temporary, { force: true }));
+    } catch (error) {
+      await rm(temporary, { force: true });
+      if (error instanceof OpxError) throw error;
       throw new OpxError("APP_STORAGE_CONFIG_WRITE_FAILED", "Could not persist application storage bindings.");
+    } finally {
+      await rmdir(lockPath).catch(() => undefined);
+    }
+  }
+}
+
+async function acquireStorageLock(directory: string): Promise<string> {
+  const lockPath = join(directory, "application-storage.mutex");
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    let created = false;
+    try {
+      await mkdir(lockPath, { mode: 0o700 });
+      created = true;
+      const metadata = await lstat(lockPath);
+      if (!metadata.isDirectory() || metadata.isSymbolicLink() || (typeof process.getuid === "function" && metadata.uid !== process.getuid())) throw new OpxError("APP_STORAGE_LOCK_FAILED", "The application-storage lock is not a private directory owned by the current user.");
+      await chmod(lockPath, 0o700);
+      return lockPath;
+    } catch (error) {
+      if (created) await rmdir(lockPath).catch(() => undefined);
+      if (error instanceof OpxError) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new OpxError("APP_STORAGE_LOCK_FAILED", "Could not create the application-storage lock.");
+      if (Date.now() >= deadline) throw new OpxError("APP_STORAGE_LOCK_FAILED", "Another process is updating application storage, or a stale lock needs manual review.");
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50));
     }
   }
 }
@@ -162,7 +202,7 @@ function commandFor(operation: Exclude<OpxOperation, { kind: "storage.readBindin
     case "system.info": return { expected: "capabilities", args: ["capabilities", "--json"] };
     case "servers.list": return { expected: "list", args: ["list", "--json"] };
     case "servers.get": return { expected: "info", args: ["info", operation.serverId, "--json"] };
-    case "manager.status": return { expected: "daemon status", args: ["daemon", "status", "--json"] };
+    case "manager.status": return { expected: "status", args: ["daemon", "status", "--json"] };
     case "connection.testFresh": return { expected: "test", args: ["test", operation.serverId, "--fresh", "--json"] };
     case "connection.connect": case "connection.disconnect": case "connection.reconnect": {
       const action = operation.kind.slice("connection.".length);

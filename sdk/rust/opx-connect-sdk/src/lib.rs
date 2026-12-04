@@ -1,4 +1,3 @@
-use fs2::FileExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -117,7 +116,12 @@ impl OpxConnect {
     }
     fn discover_sync(explicit: Option<PathBuf>) -> Result<Self> {
         if let Some(path) = explicit {
-            if !path.is_absolute() { return Err(OpxError::new("OPX_CONNECT_INVALID_PATH", "An explicit OPX Connect path must be absolute.")); }
+            if !path.is_absolute() {
+                return Err(OpxError::new(
+                    "OPX_CONNECT_INVALID_PATH",
+                    "An explicit OPX Connect path must be absolute.",
+                ));
+            }
             let resolved = path.canonicalize().map_err(|_| {
                 OpxError::new(
                     "OPX_CONNECT_NOT_INSTALLED",
@@ -179,23 +183,22 @@ impl OpxConnect {
                 "OPX Connect returned incomplete capability data.",
             )
         })?;
-        if let Some(files) = &capabilities.file_access {
-            if files.available
-                && (files.api_version != 1
-                    || !["list", "stat", "read", "upload", "download", "mkdir"]
-                        .iter()
-                        .all(|required| {
-                            files
-                                .operations
-                                .iter()
-                                .any(|operation| operation == required)
-                        }))
-            {
-                return Err(OpxError::new(
-                    "OPX_CONNECT_INCOMPATIBLE",
-                    "This SDK requires file-access API version 1 with list, stat, read, upload, download and mkdir support.",
-                ));
-            }
+        if let Some(files) = &capabilities.file_access
+            && files.available
+            && (files.api_version != 1
+                || !["list", "stat", "read", "upload", "download", "mkdir"]
+                    .iter()
+                    .all(|required| {
+                        files
+                            .operations
+                            .iter()
+                            .any(|operation| operation == required)
+                    }))
+        {
+            return Err(OpxError::new(
+                "OPX_CONNECT_INCOMPATIBLE",
+                "This SDK requires file-access API version 1 with list, stat, read, upload, download and mkdir support.",
+            ));
         }
         if capabilities.synchronization.as_ref().is_some_and(|sync| {
             sync.get("available").and_then(Value::as_bool) == Some(true)
@@ -284,7 +287,7 @@ impl SystemApi {
             .client
             .request(
                 vec!["daemon".into(), "status".into(), "--json".into()],
-                "daemon status",
+                "status",
             )
             .await
         {
@@ -884,7 +887,12 @@ fn open_binding(app_id: &str, server_id: Uuid, root: Option<&str>) -> Result<Sto
     let path_exists = match fs::symlink_metadata(&path) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return Err(OpxError::new("APP_STORAGE_CONFIG_INVALID", "Application storage configuration could not be inspected.")),
+        Err(_) => {
+            return Err(OpxError::new(
+                "APP_STORAGE_CONFIG_INVALID",
+                "Application storage configuration could not be inspected.",
+            ));
+        }
     };
     let mut entries: Vec<StorageBinding> = if path_exists {
         let meta = fs::symlink_metadata(&path).map_err(|_| {
@@ -930,8 +938,15 @@ fn open_binding(app_id: &str, server_id: Uuid, root: Option<&str>) -> Result<Sto
     };
     let mut app_ids = HashSet::new();
     for entry in &entries {
-        if entry.schema_version != 1 || validate_app_id(&entry.app_id).is_err() || !valid_storage_root(&entry.remote_root) || !app_ids.insert(entry.app_id.as_str()) {
-            return Err(OpxError::new("APP_STORAGE_CONFIG_INVALID", "Application storage bindings contain invalid or duplicate entries."));
+        if entry.schema_version != 1
+            || validate_app_id(&entry.app_id).is_err()
+            || !valid_storage_root(&entry.remote_root)
+            || !app_ids.insert(entry.app_id.as_str())
+        {
+            return Err(OpxError::new(
+                "APP_STORAGE_CONFIG_INVALID",
+                "Application storage bindings contain invalid or duplicate entries.",
+            ));
         }
     }
     if let Some(existing) = entries.iter().find(|entry| entry.app_id == app_id) {
@@ -941,13 +956,11 @@ fn open_binding(app_id: &str, server_id: Uuid, root: Option<&str>) -> Result<Sto
                 "This application is already bound to a different server; explicitly review and change its binding.",
             ));
         }
-        if let Some(_) = root {
-            if existing.remote_root != approved_root {
-                return Err(OpxError::new(
-                    "APP_STORAGE_BINDING_ROOT_MISMATCH",
-                    "This application already has a different approved storage root.",
-                ));
-            }
+        if root.is_some() && existing.remote_root != approved_root {
+            return Err(OpxError::new(
+                "APP_STORAGE_BINDING_ROOT_MISMATCH",
+                "This application already has a different approved storage root.",
+            ));
         }
         return Ok(existing.clone());
     }
@@ -1001,20 +1014,59 @@ fn config_file() -> Result<PathBuf> {
     ensure_private_directory(directory)?;
     Ok(path)
 }
-fn lock_binding_file(path: &Path) -> Result<fs::File> {
-    let lock_path = path.with_extension("lock");
-    if matches!(fs::symlink_metadata(&lock_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&lock_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+struct BindingLock(PathBuf);
+impl Drop for BindingLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+fn lock_binding_file(path: &Path) -> Result<BindingLock> {
+    let lock_path = path.with_file_name("application-storage.mutex");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::create_dir(&lock_path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let metadata = match fs::symlink_metadata(&lock_path) {
+                        Ok(metadata) => metadata,
+                        Err(_) => {
+                            let _ = fs::remove_dir(&lock_path);
+                            return Err(OpxError::new(
+                                "APP_STORAGE_LOCK_FAILED",
+                                "Could not inspect the application storage lock.",
+                            ));
+                        }
+                    };
+                    if metadata.uid() != unsafe { geteuid() } {
+                        let _ = fs::remove_dir(&lock_path);
+                        return Err(OpxError::new(
+                            "APP_STORAGE_LOCK_FAILED",
+                            "The application storage lock is not owned by the current user.",
+                        ));
+                    }
+                    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o700)).map_err(
+                        |_| {
+                            let _ = fs::remove_dir(&lock_path);
+                            OpxError::new(
+                                "APP_STORAGE_LOCK_FAILED",
+                                "Could not secure the application storage lock.",
+                            )
+                        },
+                    )?;
+                }
+                return Ok(BindingLock(lock_path));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if Instant::now() >= deadline {
+                    return Err(OpxError::new(
+                        "APP_STORAGE_LOCK_FAILED",
+                        "Another process is updating application storage, or a stale lock needs manual review.",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
             Err(_) => {
                 return Err(OpxError::new(
                     "APP_STORAGE_LOCK_FAILED",
@@ -1023,51 +1075,6 @@ fn lock_binding_file(path: &Path) -> Result<fs::File> {
             }
         }
     }
-    let metadata = fs::symlink_metadata(&lock_path).map_err(|_| {
-        OpxError::new(
-            "APP_STORAGE_LOCK_FAILED",
-            "Could not inspect the application storage lock.",
-        )
-    })?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(OpxError::new(
-            "APP_STORAGE_LOCK_FAILED",
-            "The application storage lock is not a regular file.",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != unsafe { geteuid() } {
-            return Err(OpxError::new(
-                "APP_STORAGE_LOCK_FAILED",
-                "The application storage lock is not owned by the current user.",
-            ));
-        }
-        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(|_| {
-            OpxError::new(
-                "APP_STORAGE_LOCK_FAILED",
-                "Could not secure the application storage lock.",
-            )
-        })?;
-    }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .map_err(|_| {
-            OpxError::new(
-                "APP_STORAGE_LOCK_FAILED",
-                "Could not open the application storage lock.",
-            )
-        })?;
-    FileExt::lock_exclusive(&file).map_err(|_| {
-        OpxError::new(
-            "APP_STORAGE_LOCK_FAILED",
-            "Could not acquire the application storage lock.",
-        )
-    })?;
-    Ok(file)
 }
 fn ensure_private_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -1132,7 +1139,12 @@ fn write_bindings(path: &Path, bindings: &[StorageBinding]) -> Result<()> {
                     "Application storage bindings could not be serialized.",
                 )
             })?;
-    if bytes.len() > APP_STORAGE_LIMIT { return Err(OpxError::new("APP_STORAGE_CONFIG_INVALID", "Application storage configuration exceeds its size limit.")); }
+    if bytes.len() as u64 > APP_STORAGE_LIMIT {
+        return Err(OpxError::new(
+            "APP_STORAGE_CONFIG_INVALID",
+            "Application storage configuration exceeds its size limit.",
+        ));
+    }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1146,18 +1158,26 @@ fn write_bindings(path: &Path, bindings: &[StorageBinding]) -> Result<()> {
             "Could not create an application storage configuration update.",
         )
     })?;
-    let written = file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| {
-        OpxError::new(
-            "APP_STORAGE_CONFIG_WRITE_FAILED",
-            "Could not save application storage bindings.",
-        )
-    });
+    let written = file
+        .write_all(&bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_WRITE_FAILED",
+                "Could not save application storage bindings.",
+            )
+        });
     drop(file);
     written?;
     #[cfg(unix)]
     if path.exists() {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| OpxError::new("APP_STORAGE_CONFIG_WRITE_FAILED", "Could not secure application storage configuration permissions."))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| {
+            OpxError::new(
+                "APP_STORAGE_CONFIG_WRITE_FAILED",
+                "Could not secure application storage configuration permissions.",
+            )
+        })?;
     }
     fs::rename(&temporary, path).map_err(|_| {
         let _ = fs::remove_file(&temporary);
@@ -1384,9 +1404,9 @@ mod tests {
         assert!(validate_relative_path("a\\b").is_err());
         assert!(validate_relative_path("a\0b").is_err());
         assert!(validate_relative_path(".").is_ok());
-        assert!(valid_storage_root("/home/user/OPX").is_ok());
-        assert!(valid_storage_root("//home/user").is_err());
-        assert!(valid_storage_root("../outside").is_err());
+        assert!(valid_storage_root("/home/user/OPX"));
+        assert!(!valid_storage_root("//home/user"));
+        assert!(!valid_storage_root("../outside"));
     }
     #[test]
     fn app_ids_are_validated() {
