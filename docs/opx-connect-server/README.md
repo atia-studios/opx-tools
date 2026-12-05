@@ -56,6 +56,19 @@ sudo -u opx-connect-server /usr/local/sbin/opx-connect-server --config /etc/opx-
 
 The exact paths and class labels are administrator choices. Registration creates only `.opx-connect-managed` at the mount root, as a private service-owned directory; it does not touch unrelated files. Register the mount **after** it is mounted. Never register an unmounted mountpoint and assume it will later be mounted there.
 
+### Controlled installation smoke test with a dedicated directory
+
+For a first, low-risk personal installation test, use a new, empty directory and explicitly treat it as test storage. This directory is on the filesystem containing `/srv`; it is **not** a separate disk or mount and does not verify missing-mount protection. Do not substitute it for registered mounts when storing real application data. The `test ! -e` guard refuses to change an existing directory's ownership or contents:
+
+```sh
+sudo test ! -e /srv/opx-connect-storage-test
+sudo install -d -o opx-connect-server -g opx-connect-storage -m 0700 /srv/opx-connect-storage-test
+sudo -u opx-connect-server /usr/local/sbin/opx-connect-server --config /etc/opx-connect-server/server.toml volume register --path /srv/opx-connect-storage-test --priority 10 --classes default --min-free-bytes 1073741824
+sudo -u opx-connect-server /usr/local/sbin/opx-connect-server --config /etc/opx-connect-server/server.toml volume list
+```
+
+The default storage class is seeded by server initialization. The test directory can be removed only after checking it contains no managed objects, disabling/removing its empty registration, and confirming the exact path; do not run recursive cleanup on a mount.
+
 `ProtectSystem=full` in the included systemd unit restricts writes to protected system paths. If registered volumes are in a path systemd has made read-only (for example under `/var`), add a reviewed unit override with `ReadWritePaths=/the/registered/mount`; do not weaken the sandbox globally without need.
 
 Register the SSH subsystem without replacing the server's existing SSH settings. First inspect `/etc/ssh/sshd_config` and its `Include` directives. If the daemon includes `/etc/ssh/sshd_config.d/*.conf` and no subsystem with this name already exists, install the provided snippet and validate before reloading:
